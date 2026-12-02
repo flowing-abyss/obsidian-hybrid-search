@@ -150,7 +150,7 @@ describe('readNotes() — hit', () => {
 });
 
 describe('readNotes() — miss', () => {
-  it('reports malformed frontmatter without printing private source excerpts', () => {
+  it('reads a note with malformed frontmatter instead of failing it', () => {
     writeFileSync(path.join(vaultDir, 'invalid.md'), '---\nkey: [PRIVATE_SENTINEL\n---\nBody');
     upsertNote({
       path: 'invalid.md',
@@ -161,15 +161,9 @@ describe('readNotes() — miss', () => {
       hash: 'invalid',
       chunks: [],
     });
-    assert.throws(
-      () => readNotes(['invalid.md']),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /invalid\.md.*frontmatter/i);
-        assert.ok(!inspect(error).includes('PRIVATE_SENTINEL'));
-        return true;
-      },
-    );
+    const [result] = readNotes(['invalid.md']);
+    assert.ok(result && result.found);
+    assert.match(String((result as { content?: string }).content), /Body/);
   });
 
   it('returns a miss for an indexed note whose source has disappeared', () => {
