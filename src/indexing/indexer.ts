@@ -1440,7 +1440,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
 interface WikiCatalog {
   pathSet: Set<string>;
   titleMap: Map<string, string>;
-  basenameMap: Map<string, string>;
+  basenameMap: Map<string, string[]>;
   suffixMap: Map<string, string>;
   aliasMap: Map<string, string>;
 }
@@ -1457,14 +1457,18 @@ function loadWikiCatalog(allNotes = readWikiCatalogRows()): WikiCatalog {
   // case-insensitive with respect to the note filename.
   // suffixMap: for partial-path wikilinks like [[sub/note]] that don't match
   // the exact vault-relative path but share a trailing path segment.
-  const basenameMap = new Map<string, string>();
+  // basenameMap keeps every note with a given basename so an ambiguous
+  // [[name]] can prefer the note in the linking note's own folder, as Obsidian does.
+  const basenameMap = new Map<string, string[]>();
   const suffixMap = new Map<string, string>();
   // aliasMap: NFD-normalized + lowercased for the same reason as titleMap.
   const aliasMap = new Map<string, string>();
 
   for (const n of allNotes) {
     const base = path.basename(n.path).toLowerCase();
-    if (!basenameMap.has(base)) basenameMap.set(base, n.path);
+    const sameBase = basenameMap.get(base);
+    if (sameBase) sameBase.push(n.path);
+    else basenameMap.set(base, [n.path]);
 
     // Build all trailing sub-paths so [[sub/note]] matches 'folder/sub/note.md'
     const parts = n.path.split('/');
@@ -1489,6 +1493,18 @@ function loadWikiCatalog(allNotes = readWikiCatalogRows()): WikiCatalog {
   }
 
   return { pathSet, titleMap, basenameMap, suffixMap, aliasMap };
+}
+
+// Obsidian resolves an ambiguous [[name]] to the note in the linking note's own
+// folder when there is one; otherwise keep the first note seen.
+function pickBasenameCandidate(
+  candidates: string[] | undefined,
+  fromPath: string,
+): string | undefined {
+  const others = candidates?.filter((candidate) => candidate !== fromPath);
+  if (!others || others.length === 0) return undefined;
+  const fromDir = path.dirname(fromPath);
+  return others.find((candidate) => path.dirname(candidate) === fromDir) ?? others[0];
 }
 
 function resolveWikiTargets(raw: string[], fromPath: string, catalog: WikiCatalog): string[] {
@@ -1518,8 +1534,8 @@ function resolveWikiTargets(raw: string[], fromPath: string, catalog: WikiCatalo
     }
 
     // 3. Basename match — case-insensitive so [[My Note]] finds 'my note.md'
-    const byBasename = basenameMap.get(base.toLowerCase());
-    if (byBasename && byBasename !== fromPath) {
+    const byBasename = pickBasenameCandidate(basenameMap.get(base.toLowerCase()), fromPath);
+    if (byBasename) {
       resolved.push(byBasename);
       continue;
     }

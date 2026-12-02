@@ -231,7 +231,24 @@ describe('resolveWikilinks', () => {
     // Note whose alias contains an NFC character
     const nfcAlias = 'caf\u00e9';
     insertNote({ path: 'cafe.md', title: 'Cafe Note', aliases: [nfcAlias] });
+
+    // Two notes sharing a basename in different folders
+    insertNote({ path: 'chains/twin.md', title: 'twin' });
+    insertNote({ path: 'documents/twin.md', title: 'twin' });
   });
+
+  // ── ambiguous basenames ─────────────────────────────────────────────────────
+
+  it.each([
+    { from: 'documents/source.md', expected: 'documents/twin.md' },
+    { from: 'chains/source.md', expected: 'chains/twin.md' },
+  ])(
+    'resolves an ambiguous [[twin]] from $from to the note in the same folder',
+    ({ from, expected }) => {
+      const result = resolveWikilinks('[[twin]]', from);
+      assert.deepEqual(result, [expected]);
+    },
+  );
 
   afterAll(() => {
     closeDb();
