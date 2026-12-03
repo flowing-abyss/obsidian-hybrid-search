@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1069,4 +1070,96 @@ describe('fresh embedding dimension readiness', () => {
       assert.equal(await getEmbeddingDim(), 4);
     });
   }
+});
+
+describe('local inference and the event loop', () => {
+  beforeEach(() => {
+    vi.useRealTimers();
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_BASE_URL;
+    clearOllamaSemaphore();
+  });
+  afterEach(() => {
+    process.env.OPENAI_API_KEY = 'test-key';
+    process.env.OPENAI_BASE_URL = 'https://api.test/v1';
+    clearOllamaSemaphore();
+  });
+
+  // Mirrors onnxruntime-node: the session runs synchronously inside setImmediate.
+  function blockingPipeline(onRun: () => void, gate?: Promise<void>) {
+    return Object.assign(
+      vi.fn(
+        () =>
+          new Promise((resolve, reject) => {
+            setImmediate(() => {
+              onRun();
+              const end = performance.now() + 2;
+              while (performance.now() < end) {
+                // busy, like a native inference holding the main thread
+              }
+              if (gate) gate.then(() => resolve({ data: new Float32Array([0.1, 0.2]) }), reject);
+              else resolve({ data: new Float32Array([0.1, 0.2]) });
+            });
+          }),
+      ),
+      { tokenizer: { encode: vi.fn(() => [101, 11, 102]) } },
+    );
+  }
+
+  it('lets timers run between local inferences, so a lease heartbeat cannot starve', async () => {
+    const events: string[] = [];
+    const pipeline = blockingPipeline(() => events.push('run'));
+    huggingFaceMocks.pipeline.mockResolvedValue(pipeline);
+    let ticking = true;
+    const tick = () => {
+      events.push('tick');
+      if (ticking) setTimeout(tick, 0);
+    };
+    setTimeout(tick, 0);
+    const chunks = Array.from({ length: 10 }, (_, index) => `chunk ${index}`);
+
+    // Several files at once, as indexBatch embeds them.
+    await Promise.all([embedDetailed(chunks), embedDetailed(chunks), embedDetailed(chunks)]);
+    ticking = false;
+
+    assert.equal(pipeline.mock.calls.length, 30);
+    let longest = 0;
+    let streak = 0;
+    for (const event of events) {
+      streak = event === 'run' ? streak + 1 : 0;
+      longest = Math.max(longest, streak);
+    }
+    assert.ok(longest <= 1, `${longest} inferences ran back to back with no timer between them`);
+  });
+
+  it('cancels queued local inferences with one owner listener and runs none of them', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const pipeline = blockingPipeline(() => markStarted(), held);
+    huggingFaceMocks.pipeline.mockResolvedValue(pipeline);
+    const controller = new AbortController();
+    const reason = new Error('queued owner stopped');
+    const work = Promise.allSettled(
+      Array.from({ length: 16 }, (_, index) =>
+        embedDetailed([`note ${index}`], 'document', { signal: controller.signal }),
+      ),
+    );
+
+    await started;
+    const activeListeners = getEventListeners(controller.signal, 'abort').length;
+    controller.abort(reason);
+    release();
+    const results = await work;
+
+    assert.equal(pipeline.mock.calls.length, 1, 'queued inferences must never start');
+    assert.ok(results.every((result) => result.status === 'rejected' && result.reason === reason));
+    assert.ok(activeListeners <= 2, 'queueing must share one owner listener');
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  });
 });
