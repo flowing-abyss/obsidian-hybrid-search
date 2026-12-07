@@ -1,6 +1,6 @@
 {
   "name": "obsidian-hybrid-search",
-  "version": "0.17.9",
+  "version": "0.17.10",
   "mcpName": "io.github.flowing-abyss/obsidian-hybrid-search",
   "type": "module",
   "bin": {
@@ -113,9 +113,9 @@
     "eslint-plugin-sonarjs": "^4.2.3",
     "fast-check": "4.10.2",
     "husky": "^9.1.7",
-    "knip": "^6.49.0",
+    "knip": "^6.53.0",
     "lint-staged": "^16.4.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "prettier-plugin-organize-imports": "^4.3.0",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
