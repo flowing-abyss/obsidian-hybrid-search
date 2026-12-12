@@ -5,6 +5,7 @@ import {
   upsertLinks,
   upsertMarkdownLinks,
   upsertNoteUrls,
+  WIKI_LINKS_KEY,
   withIndexMutation,
 } from './db.js';
 import type { IndexLease } from './index-ownership.js';
@@ -83,36 +84,6 @@ export function updateNoteMtime(lease: IndexLease, mtime: number, relPath: strin
   });
 }
 
-export function storePopulateMissingLinks(
-  lease: IndexLease,
-  resolveWikilinks: (content: string, fromPath: string) => string[],
-): void {
-  return withIndexMutation(lease, () => {
-    const db = getDb();
-    const done = (
-      db.prepare("SELECT value FROM settings WHERE key = 'links_v1'").get() as
-        { value: string } | undefined
-    )?.value;
-    if (done) return;
-
-    const notes = db
-      .prepare('SELECT path, content, frontmatter FROM notes WHERE content IS NOT NULL')
-      .all() as {
-      path: string;
-      content: string;
-      frontmatter: string;
-    }[];
-    let changed = false;
-    for (const note of notes) {
-      const links = resolveWikilinks((note.frontmatter || '') + '\n' + note.content, note.path);
-      changed = upsertLinks(lease, note.path, links) || changed;
-    }
-
-    if (changed) bumpGraphVersion();
-    db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('links_v1', '1')").run();
-  });
-}
-
 export function storePopulateMissingMarkdownReferences(
   lease: IndexLease,
   resolveMarkdownReferencesForNote: (
@@ -150,14 +121,27 @@ export function storePopulateMissingMarkdownReferences(
   });
 }
 
+export function storePopulateMissingLinks(
+  lease: IndexLease,
+  resolve: (content: string, fromPath: string) => string[],
+): void {
+  storeResolveAllLinks(lease, () => resolve, true);
+}
+
 export function storeResolveAllLinks(
   lease: IndexLease,
   createWikilinkResolver: () => (content: string, fromPath: string) => string[],
+  onlyMissing = false,
 ): void {
   return withIndexMutation(lease, () => {
     const db = getDb();
+    if (onlyMissing && db.prepare('SELECT 1 FROM settings WHERE key = ?').get(WIKI_LINKS_KEY))
+      return;
     const notes = db
-      .prepare('SELECT path, content, frontmatter FROM notes WHERE content IS NOT NULL')
+      .prepare(
+        `SELECT path, content, frontmatter FROM notes WHERE content IS NOT NULL
+        AND (instr(content, '[[') OR instr(frontmatter, '[[') OR path IN (SELECT from_path FROM links))`,
+      )
       .all() as {
       path: string;
       content: string;
@@ -171,7 +155,7 @@ export function storeResolveAllLinks(
     }
     // Startup migrations must not repeat a completed full-vault repair.
     if (changed) bumpGraphVersion();
-    db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('links_v1', '1')").run();
+    db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES(?, '1')").run(WIKI_LINKS_KEY);
   });
 }
 

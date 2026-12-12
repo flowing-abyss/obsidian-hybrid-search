@@ -22,6 +22,13 @@ import {
 
 type DB = InstanceType<typeof Database>;
 
+// Derived edges can be repaired from stored text without embedding any notes.
+export const WIKI_LINKS_KEY = 'links_v2';
+
+function invalidateWikiLinks(db: DB): void {
+  db.prepare('DELETE FROM settings WHERE key = ?').run(WIKI_LINKS_KEY);
+}
+
 let _db: DB | null = null;
 let _ownership: IndexOwnershipStore | null = null;
 
@@ -996,8 +1003,11 @@ export function upsertNote(
         note.aliases?.filter((alias): alias is string => typeof alias === 'string') ?? [];
       const aliasesJson = aliases.length > 0 ? JSON.stringify(aliases) : null;
 
-      const existing = db.prepare('SELECT id FROM notes WHERE path = ?').get(note.path) as
-        { id: number } | undefined;
+      const existing = db
+        .prepare('SELECT id, title, aliases FROM notes WHERE path = ?')
+        .get(note.path) as { id: number; title: string; aliases: string | null } | undefined;
+      if (!existing || existing.title !== note.title || existing.aliases !== aliasesJson)
+        invalidateWikiLinks(db);
 
       const fmString = note.frontmatter ? yamlStringify(note.frontmatter) : '';
 
@@ -1175,6 +1185,7 @@ export function deleteNote(lease: IndexLease, notePath: string, keepLinks = fals
     }
     db.prepare('DELETE FROM note_urls WHERE from_path = ?').run(notePath);
     db.prepare('DELETE FROM notes WHERE id = ?').run(note.id);
+    invalidateWikiLinks(db);
     logEvent('deleted', notePath);
     bumpDbVersion();
   });
@@ -1939,6 +1950,7 @@ export function replaceActiveIndex(
     }
     const setting = db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)');
     setting.run('embedding_model', target.modelName);
+    setting.run(WIKI_LINKS_KEY, '1');
     if (target.chunkPolicy) saveChunkPolicy(db, target.chunkPolicy);
     else db.prepare("DELETE FROM settings WHERE key IN ('chunk_tokens','context_length')").run();
     setting.run('content_policy', target.contentPolicySignature ?? CONTENT_POLICY_IDENTITY);

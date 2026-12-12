@@ -17,6 +17,7 @@ import {
 } from '../content/markdown-references.js';
 import { extractMarkdownNote, extractNoteTags, parseWikilinks } from '../content/note-extractor.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
+import { createWikiTargetResolver } from '../content/wikilinks.js';
 import {
   activeModelName,
   embedDetailed,
@@ -727,14 +728,11 @@ export async function indexFileWithRecovery(
   return retry;
 }
 
-/**
- * One-time migration: populate links from stored note content for all notes
- * that were indexed before the links feature was added. No API calls — just
- * wikilink parsing and DB writes.
- */
-// eslint-disable-next-line @typescript-eslint/require-await
+// Catalog edits can change the destination of a link in an untouched source.
 export async function populateMissingLinks(run: IndexRunContext): Promise<void> {
-  storePopulateMissingLinks(run.lease, resolveWikilinks);
+  await runWithDatabaseRecovery(run, 'wiki link repair', () =>
+    storePopulateMissingLinks(run.lease, createWikilinkResolver()),
+  );
 }
 
 /**
@@ -1097,6 +1095,7 @@ async function processQueue(run: IndexRunContext, contextLength: number): Promis
         queue.processed += batch.length;
         publishProgress(run, queue);
       }
+      await populateMissingLinks(run);
       const suffix = failed ? ` — ${failed} errors` : '';
       process.stderr.write(`Indexing complete${suffix}\n`);
       if (failed === 0)
@@ -1149,6 +1148,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
   const pendingUnlinks = new Set<string>();
   const watchers: FSWatcher[] = [];
   const pendingReady = new Set<FSWatcher>();
+  let linkTimer: ReturnType<typeof setTimeout> | undefined;
   let policyTimer: ReturnType<typeof setTimeout> | undefined;
   let policyRefreshPending = false;
   let closed = false;
@@ -1335,6 +1335,19 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
         }
       };
 
+      // Coalesce subtree removals and let atomic saves settle before choosing a fallback.
+      const scheduleLinkRepair = () => {
+        if (linkTimer) clearTimeout(linkTimer);
+        linkTimer = setTimeout(() => {
+          void withIndexingDbLock(async () => {
+            if (!closed && !run.signal.aborted) await populateMissingLinks(run);
+          }).catch((error) => {
+            if (!closed && !run.signal.aborted && !(error instanceof IndexLeaseLostError))
+              console.warn('[watcher] link repair error:', error);
+          });
+        }, config.debounce);
+      };
+
       const safeHandleUnlink = (filePath: string) => {
         if (closed || run.signal.aborted || pendingUnlinks.has(filePath)) return;
         pendingUnlinks.add(filePath);
@@ -1372,7 +1385,9 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
                 return true;
               }),
             );
-            if (!deleted && !closed && !run.signal.aborted) handleFileChange(filePath);
+            if (closed || run.signal.aborted) return;
+            if (deleted) scheduleLinkRepair();
+            else handleFileChange(filePath);
           } catch (err) {
             if (run.signal.aborted || err instanceof IndexLeaseLostError) return;
             const msg = err instanceof Error ? err.message : String(err);
@@ -1413,6 +1428,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
       settleStopped();
       for (const timer of fileDelays.values()) clearTimeout(timer);
       fileDelays.clear();
+      if (linkTimer) clearTimeout(linkTimer);
       if (policyTimer) clearTimeout(policyTimer);
       closing ??= initialization.then(async () => {
         const results = await Promise.allSettled(
@@ -1437,119 +1453,20 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
   return handle;
 }
 
-interface WikiCatalog {
-  pathSet: Set<string>;
-  titleMap: Map<string, string>;
-  basenameMap: Map<string, string>;
-  suffixMap: Map<string, string>;
-  aliasMap: Map<string, string>;
-}
-
-function loadWikiCatalog(allNotes = readWikiCatalogRows()): WikiCatalog {
-  const pathSet = new Set(allNotes.map((n) => n.path));
-
-  // titleMap: NFD-normalized + lowercased for reliable cross-platform matching.
-  // Titles from frontmatter may be NFC; titles derived from filenames on macOS
-  // are NFD. Normalising to NFD before lowercasing ensures both forms match.
-  const titleMap = new Map(allNotes.map((n) => [n.title.normalize('NFD').toLowerCase(), n.path]));
-
-  // basenameMap: case-insensitive (lowercase key) — Obsidian wikilinks are
-  // case-insensitive with respect to the note filename.
-  // suffixMap: for partial-path wikilinks like [[sub/note]] that don't match
-  // the exact vault-relative path but share a trailing path segment.
-  const basenameMap = new Map<string, string>();
-  const suffixMap = new Map<string, string>();
-  // aliasMap: NFD-normalized + lowercased for the same reason as titleMap.
-  const aliasMap = new Map<string, string>();
-
-  for (const n of allNotes) {
-    const base = path.basename(n.path).toLowerCase();
-    if (!basenameMap.has(base)) basenameMap.set(base, n.path);
-
-    // Build all trailing sub-paths so [[sub/note]] matches 'folder/sub/note.md'
-    const parts = n.path.split('/');
-    for (let i = 1; i < parts.length; i++) {
-      const suffix = parts.slice(i).join('/').toLowerCase();
-      if (!suffixMap.has(suffix)) suffixMap.set(suffix, n.path);
-    }
-
-    if (n.aliases) {
-      try {
-        const aliases = JSON.parse(n.aliases) as string[];
-        for (const alias of aliases) {
-          const key = alias.normalize('NFD').toLowerCase();
-          if (alias && !aliasMap.has(key)) {
-            aliasMap.set(key, n.path);
-          }
-        }
-      } catch {
-        /* ignore malformed aliases */
-      }
-    }
-  }
-
-  return { pathSet, titleMap, basenameMap, suffixMap, aliasMap };
-}
-
-function resolveWikiTargets(raw: string[], fromPath: string, catalog: WikiCatalog): string[] {
-  const { pathSet, titleMap, basenameMap, suffixMap, aliasMap } = catalog;
-
-  const resolved: string[] = [];
-  for (const rawTarget of raw) {
-    const target = normalizeNotePath(rawTarget);
-    const withMd = target.endsWith('.md') ? target : target + '.md';
-    const base = path.basename(withMd);
-
-    // 1. Exact vault-relative path match (already NFD-normalised)
-    if (pathSet.has(withMd) && withMd !== fromPath) {
-      resolved.push(withMd);
-      continue;
-    }
-
-    // 2. Suffix/partial-path match: [[sub/note]] → 'folder/sub/note.md'
-    //    Only applied when the target contains a directory separator so we
-    //    don't accidentally use this for plain note-name wikilinks.
-    if (withMd.includes('/')) {
-      const bySuffix = suffixMap.get(withMd.toLowerCase());
-      if (bySuffix && bySuffix !== fromPath) {
-        resolved.push(bySuffix);
-        continue;
-      }
-    }
-
-    // 3. Basename match — case-insensitive so [[My Note]] finds 'my note.md'
-    const byBasename = basenameMap.get(base.toLowerCase());
-    if (byBasename && byBasename !== fromPath) {
-      resolved.push(byBasename);
-      continue;
-    }
-
-    // 4. Alias match (NFD-normalised, case-insensitive)
-    const byAlias = aliasMap.get(target.toLowerCase());
-    if (byAlias && byAlias !== fromPath) {
-      resolved.push(byAlias);
-      continue;
-    }
-
-    // 5. Title match (NFD-normalised, case-insensitive)
-    const byTitle = titleMap.get(target.toLowerCase());
-    if (byTitle && byTitle !== fromPath) {
-      resolved.push(byTitle);
-    }
-  }
-
-  return [...new Set(resolved)];
-}
-
 function createWikilinkResolver(
   rows?: ReturnType<typeof readWikiCatalogRows>,
 ): (content: string, fromPath: string) => string[] {
-  let catalog: WikiCatalog | undefined;
+  let resolve: ReturnType<typeof createWikiTargetResolver> | undefined;
   return (content, fromPath) => {
     const raw = parseWikilinks(content);
     if (raw.length === 0) return [];
-    catalog ??= loadWikiCatalog(rows);
-    return resolveWikiTargets(raw, fromPath, catalog);
+    resolve ??= createWikiTargetResolver(rows ?? readWikiCatalogRows());
+    const links = new Set<string>();
+    for (const target of raw) {
+      const match = resolve(target, fromPath);
+      if (match && match !== fromPath) links.add(match);
+    }
+    return [...links];
   };
 }
 

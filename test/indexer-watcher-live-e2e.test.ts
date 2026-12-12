@@ -169,6 +169,28 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
     assert.ok(await waitFor(() => !indexedPaths().includes('two.md')), 'two.md should be removed');
   });
 
+  it('repairs links in an untouched source when matching files appear or disappear', async () => {
+    const outgoing = () =>
+      (
+        getDb()
+          .prepare("SELECT to_path FROM links WHERE from_path = 'local/source.md' ORDER BY to_path")
+          .all() as { to_path: string }[]
+      ).map((row) => row.to_path);
+    mkdirSync(abs('local'));
+    mkdirSync(abs('other'));
+    writeFileSync(abs('local/source.md'), '[[Twin]] [[local/Twin]]');
+    assert.ok(await waitFor(() => indexedPaths().includes('local/source.md')));
+    assert.deepEqual(outgoing(), []);
+    writeFileSync(abs('other/Twin.md'), 'Distant');
+    assert.ok(await waitFor(() => outgoing().join() === 'other/Twin.md'));
+    writeFileSync(abs('local/Twin.md'), 'Nearby');
+    assert.ok(await waitFor(() => outgoing().join() === 'local/Twin.md'));
+    unlinkSync(abs('local/Twin.md'));
+    assert.ok(await waitFor(() => outgoing().join() === 'other/Twin.md'));
+    unlinkSync(abs('other/Twin.md'));
+    assert.ok(await waitFor(() => outgoing().length === 0));
+  }, 30_000);
+
   it('indexes atomic saves without dropping the note', async () => {
     writeFileSync(abs('atomic.md'), '# Original content');
     assert.ok(await waitFor(() => indexedPaths().includes('atomic.md')));

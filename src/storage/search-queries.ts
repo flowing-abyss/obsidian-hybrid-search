@@ -296,6 +296,18 @@ export function readFirstChunkTexts(missingPaths: string[]) {
     .all(...missingPaths) as Array<{ path: string; text: string }>;
 }
 
+// An indexed occurrence can only lead to a stored edge or to the source itself.
+// Include the source so a self link cannot supply another note's excerpt.
+export function readWikiContextNotes(source: string) {
+  return getDb()
+    .prepare(
+      `SELECT path, title, aliases FROM notes
+       WHERE path IN (SELECT to_path FROM links WHERE from_path = ? UNION ALL SELECT ?)
+       ORDER BY id`,
+    )
+    .all(source, source) as { path: string; title: string; aliases: string | null }[];
+}
+
 export function readNoteIdentity(notePth: string) {
   const db = getDb();
   return db.prepare('SELECT path, title, tags, aliases FROM notes WHERE path = ?').get(notePth) as

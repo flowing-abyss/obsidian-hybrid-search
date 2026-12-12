@@ -8,8 +8,9 @@ import {
   extractMarkdownReferenceOccurrences,
   resolveMarkdownNoteLinks,
 } from '../content/markdown-references.js';
-import { extractMarkdownNote } from '../content/note-extractor.js';
+import { extractMarkdownNote, wikilinkOccurrences } from '../content/note-extractor.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
+import { createWikiTargetResolver } from '../content/wikilinks.js';
 import {
   buildFilterPredicate,
   hasFilterValue,
@@ -51,6 +52,7 @@ import {
   readNoteContent,
   readNoteIdentity,
   readSnippetContents,
+  readWikiContextNotes,
 } from '../storage/search-queries.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
 import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
@@ -786,35 +788,6 @@ function getSnippetFallbacks(notePaths: string[], maxChars: number): Map<string,
   );
 }
 
-/**
- * Extract the sentence/line context around a wikilink [[target]] inside note content.
- */
-function getLinkContext(noteContent: string, linkedNotePath: string, windowSize = 300): string {
-  const basename = path.basename(linkedNotePath, '.md');
-  // Match [[basename]], [[basename|alias]], [[basename#heading]], [[folder/basename]], etc.
-  const escaped = basename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`\\[\\[(?:[^\\]|#]*\\/)?${escaped}(?:[|#][^\\]]*)?\\]\\]`, 'i');
-
-  const match = regex.exec(noteContent);
-  if (!match) return '';
-
-  let start = Math.max(0, match.index - windowSize);
-  let end = Math.min(noteContent.length, match.index + match[0].length + windowSize);
-
-  // Snap to word boundaries so we don't cut mid-word
-  if (start > 0) {
-    while (start < match.index && !/\s/.test(noteContent[start]!)) start++;
-  }
-  if (end < noteContent.length) {
-    while (end > match.index + match[0].length && !/\s/.test(noteContent[end - 1]!)) end--;
-  }
-
-  const prefix = start > 0 ? '...' : '';
-  const suffix = end < noteContent.length ? '...' : '';
-  // Preserve newlines so CLI can strip line-based markdown (headings, blockquotes)
-  return prefix + noteContent.slice(start, end).trim() + suffix;
-}
-
 function getContextAroundMatch(
   noteContent: string,
   matchIndex: number,
@@ -888,6 +861,23 @@ function searchRelated(
   const results: SearchResult[] = [];
   const resultIndexes = new Map<string, number>();
   const contentCache = new Map<string, string>();
+  const wikiContexts = new Map<string, Map<string, string>>();
+
+  function wikiContext(content: string, from: string, to: string): string {
+    let contexts = wikiContexts.get(from);
+    if (!contexts) {
+      contexts = new Map();
+      const resolve = createWikiTargetResolver(readWikiContextNotes(from));
+      for (const { target, start, end } of wikilinkOccurrences(content)) {
+        const match = resolve(target, from);
+        if (match && !contexts.has(match)) {
+          contexts.set(match, getContextAroundMatch(content, start, end - start, snippetLength));
+        }
+      }
+      wikiContexts.set(from, contexts);
+    }
+    return contexts.get(to) ?? '';
+  }
 
   const makeResult = (notePth: string, depth: number, snippet: string): SearchResult | null => {
     const note = readNoteIdentity(notePth);
@@ -1018,7 +1008,7 @@ function searchRelated(
           const snippet =
             edge.matchedBy === 'markdown_link'
               ? getMarkdownLinkContext(parentContent, parentPath, edge.path, snippetLength)
-              : getLinkContext(parentContent, edge.path, snippetLength);
+              : wikiContext(parentContent, parentPath, edge.path);
           addOrMergeResult(edge.path, d, snippet, edge.matchedBy);
           if (visitedFwd.has(edge.path)) continue;
           visitedFwd.add(edge.path);
@@ -1043,7 +1033,7 @@ function searchRelated(
           const snippet =
             edge.matchedBy === 'markdown_backlink'
               ? getMarkdownLinkContext(fromContent, edge.path, parentPath, snippetLength)
-              : getLinkContext(fromContent, parentPath, snippetLength);
+              : wikiContext(fromContent, edge.path, parentPath);
           addOrMergeResult(edge.path, -d, snippet, edge.matchedBy);
           if (visitedBwd.has(edge.path)) continue;
           visitedBwd.add(edge.path);
@@ -1182,15 +1172,12 @@ export async function search(input: string, options: SearchOptions = {}): Promis
       related = related.filter((result) => allowedPaths.has(result.path));
     }
     const fallbackSnippets = getSnippetFallbacks(
-      related.filter((r) => !r.snippet || r.snippet.length < snippetLength).map((r) => r.path),
+      related.filter((r) => !r.snippet).map((r) => r.path),
       snippetLength,
     );
-    // Expand short snippets up to snippetLength, then cap
+    // A longer excerpt from the destination would hide the actual source link.
     for (const r of related) {
-      if (!r.snippet || r.snippet.length < snippetLength) {
-        const fallback = fallbackSnippets.get(r.path) ?? '';
-        if (fallback.length > r.snippet.length) r.snippet = fallback;
-      }
+      if (!r.snippet) r.snippet = fallbackSnippets.get(r.path) ?? '';
       if (r.snippet.length > snippetLength) r.snippet = r.snippet.slice(0, snippetLength);
     }
     related.forEach((r, i) => {

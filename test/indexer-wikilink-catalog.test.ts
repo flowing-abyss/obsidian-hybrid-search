@@ -21,7 +21,7 @@ vi.spyOn(embedder, 'getDocumentTokenPolicy').mockResolvedValue({
   count: (text) => Math.ceil(Array.from(text).length / 4),
 });
 
-const { indexFile, indexVaultSync, resetIndexingState, resolveWikilinks } =
+const { indexFile, indexVaultSync, populateMissingLinks, resetIndexingState, resolveWikilinks } =
   await import('./helpers/owned-indexer.js');
 
 function writeNote(name: string, content: string): string {
@@ -110,6 +110,23 @@ describe('final wiki-link repair catalog', () => {
     assert.equal(executions, 0);
   });
 
+  it('repairs orphaned references on alias changes and skips catalog work on body edits', async () => {
+    writeNote('source.md', 'See [[alternate]].');
+    writeNote('target.md', 'Old body.');
+    await indexVaultSync();
+    assert.deepEqual(outgoing('source.md'), []);
+    const edit = (body: string) =>
+      countCatalogExecutions(async () => {
+        assert.equal(await indexFile(writeNote('target.md', body), 512, true), 'indexed');
+        await populateMissingLinks();
+      });
+    assert.equal(await edit('---\naliases: [alternate]\n---\nNew body.'), 1);
+    assert.deepEqual(outgoing('source.md'), ['target.md']);
+    assert.equal(await edit('---\naliases: [alternate]\n---\nBody edit.'), 0);
+    assert.equal(await edit('No aliases now.'), 1);
+    assert.deepEqual(outgoing('source.md'), []);
+  });
+
   it('runs no catalog query when a no-op vault contains no wiki links', async () => {
     for (const name of ['plain-a', 'plain-b']) {
       assert.equal(
@@ -146,6 +163,83 @@ describe('final wiki-link repair catalog', () => {
     assert.deepEqual(resolveWikilinks('[[new title]]', 'source.md'), []);
     assert.deepEqual(resolveWikilinks('[[new alias]]', 'source.md'), ['target.md']);
     assert.deepEqual(resolveWikilinks('[[changed title]]', 'source.md'), ['target.md']);
+  });
+
+  it.each([false, true])(
+    'resolves duplicate paths independently of insertion order (reverse=%s)',
+    (reverse) => {
+      const files = [
+        'A/Twin.md',
+        'B/Twin.md',
+        'A/Deep/Sub.md',
+        'B/Deep/Sub.md',
+        'Root.md',
+        'B/Root.md',
+        'A/Far.md',
+        'Longer/Far.md',
+        'B/Deep/Child.md',
+        'A/Child.md',
+        'B/École.md'.normalize('NFD'),
+        'A/École.md'.normalize('NFD'),
+      ];
+      for (const file of reverse ? files.reverse() : files) {
+        upsertNote({
+          path: file,
+          title: path.basename(file, '.md'),
+          tags: [],
+          content: '',
+          mtime: 1,
+          hash: file,
+          chunks: [],
+        });
+      }
+
+      for (const [from, target, expected] of [
+        ['B/source.md', 'Twin', 'B/Twin.md'],
+        ['B/source.md', 'tWiN.MD#heading|text', 'B/Twin.md'],
+        ['B/source.md', 'Root', 'Root.md'],
+        ['B/source.md', './Root', 'B/Root.md'],
+        ['B/source.md', '/Root', 'Root.md'],
+        ['B/source.md', 'A/Twin', 'A/Twin.md'],
+        ['B/source.md', '../A/Twin', 'A/Twin.md'],
+        ['B/source.md', 'deep/sub', 'B/Deep/Sub.md'],
+        ['B/source.md', 'Child', 'B/Deep/Child.md'],
+        ['B/Deep/source.md', 'Twin', 'B/Twin.md'],
+        ['B/source.md', 'École\\|Label', 'B/École.md'.normalize('NFD')],
+        ['C/source.md', 'Twin', 'A/Twin.md'],
+        ['C/source.md', 'Far', 'A/Far.md'],
+        ['C/source.md', 'Deep/Sub', 'A/Deep/Sub.md'],
+      ] as const) {
+        assert.deepEqual(
+          resolveWikilinks('[[' + target + ']]', from),
+          [expected],
+          from + ' ' + target,
+        );
+      }
+    },
+  );
+
+  it('never redirects a self link or a missing explicit path to another matching basename', () => {
+    for (const file of ['A/Twin.md', 'B/Twin.md']) {
+      upsertNote({
+        path: file,
+        title: 'Twin',
+        aliases: ['Missing/Twin'],
+        tags: [],
+        content: '',
+        mtime: 1,
+        hash: file,
+        chunks: [],
+      });
+    }
+    assert.deepEqual(
+      resolveWikilinks('[[Missing/Twin]] [[./Twin]] [[/Twin]] [[../../A/Twin]]', 'C/source.md'),
+      [],
+    );
+    assert.deepEqual(resolveWikilinks('[[Twin]] [[B/Twin]] [[./Twin]]', 'B/Twin.md'), []);
+    assert.deepEqual(resolveWikilinks('[[Twin]] [[../A/Twin]] [[A/Twin]]', 'B/Twin.md'), [
+      'A/Twin.md',
+    ]);
   });
 
   it('keeps the first duplicate alias winner and last duplicate title winner', () => {

@@ -353,6 +353,7 @@ export function createIndexService(): IndexService {
           reportIndexProgress(run, paths.length, index + 1);
           onProgress?.(index + 1, paths.length);
         }
+        await populateMissingLinks(run);
         return result;
       });
     },
@@ -377,6 +378,7 @@ export function createIndexService(): IndexService {
           contextLength,
           options.force,
         );
+        await populateMissingLinks(run);
         if (status === 'indexed') return { indexed: 1, skipped: 0, errors: [] };
         if (status === 'skipped') return { indexed: 0, skipped: 1, errors: [] };
         return { indexed: 0, skipped: 0, errors: [{ path: options.path, error: status.error }] };

@@ -91,6 +91,11 @@ describe('parseInlineTags', () => {
 // ─── parseWikilinks ───────────────────────────────────────────────────────────
 
 describe('parseWikilinks', () => {
+  it('strips the table escape on an alias separator without changing the note path', () => {
+    const table = '| [[Notes/Twin\\|label]] | [[B#^block\\|label]] | [[Notes/Twin|again]] |';
+    assert.deepEqual(parseWikilinks(table), ['Notes/Twin', 'B']);
+  });
+
   it('extracts a plain wikilink', () => {
     const links = parseWikilinks('See [[my note]] for details.');
     assert.deepEqual(links, ['my note']);

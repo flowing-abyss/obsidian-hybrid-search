@@ -9,7 +9,7 @@ process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 
 const { closeDb, getDb, initVecTable, openDb } = await import('./helpers/owned-storage.js');
 const embedder = await import('../src/inference/embedder.js');
-const { indexFile, indexVaultSync, resetIndexingState } =
+const { indexFile, indexVaultSync, populateMissingLinks, resetIndexingState } =
   await import('./helpers/owned-indexer.js');
 const { runHttpMcpServer } = await import('../src/transports/mcp-http-server.js');
 
@@ -90,6 +90,22 @@ function marker(key: string): string | undefined {
 }
 
 describe('link migration completion after full vault reindex', () => {
+  it('repairs old basename fallbacks from stored text without embedding or rewriting unchanged links', async () => {
+    writeLinkedNotes();
+    await indexVaultSync();
+    const db = getDb();
+    db.exec(`
+      DELETE FROM settings WHERE key = 'links_v2';
+      INSERT OR REPLACE INTO settings(key, value) VALUES('links_v1', '1');
+      UPDATE notes SET content = '[[missing/z-target]]' WHERE path = 'a-source.md';
+    `);
+    vi.mocked(embedder.embedDetailed).mockClear();
+    await populateMissingLinks();
+    assert.deepEqual(db.prepare('SELECT * FROM links').all(), []);
+    assert.equal(marker('links_v2'), '1');
+    assert.equal(vi.mocked(embedder.embedDetailed).mock.calls.length, 0);
+  });
+
   it.each([false, true])(
     'starts HTTP without repeating completed link repairs with force=%s',
     async (force) => {
@@ -126,13 +142,13 @@ describe('link migration completion after full vault reindex', () => {
       assert.deepEqual(await indexVaultSync(force), { indexed: 0, skipped: 0, errors: [] });
       closeDb();
       openDb();
-      assert.equal(marker('links_v1'), '1');
+      assert.equal(marker('links_v2'), '1');
       assert.equal(marker('markdown_links_v1'), '1');
     },
   );
 
   it.each([
-    { table: 'links', key: 'links_v1' },
+    { table: 'links', key: 'links_v2' },
     { table: 'markdown_links', key: 'markdown_links_v1' },
   ])('keeps a failed $table repair retryable', async ({ table, key }) => {
     writeLinkedNotes();

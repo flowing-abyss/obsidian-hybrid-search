@@ -435,13 +435,13 @@ describe('populateMissingLinks', () => {
   it('is idempotent (settings flag prevents re-run)', async () => {
     await populateMissingLinks();
     const db = getDb();
-    const flag = db.prepare("SELECT value FROM settings WHERE key = 'links_v1'").get() as
+    const flag = db.prepare("SELECT value FROM settings WHERE key = 'links_v2'").get() as
       { value: string } | undefined;
     assert.equal(flag?.value, '1');
 
     // Second call should be a no-op
     await populateMissingLinks();
-    const flag2 = db.prepare("SELECT value FROM settings WHERE key = 'links_v1'").get() as
+    const flag2 = db.prepare("SELECT value FROM settings WHERE key = 'links_v2'").get() as
       { value: string } | undefined;
     assert.equal(flag2?.value, '1');
   });

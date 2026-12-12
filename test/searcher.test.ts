@@ -92,6 +92,15 @@ beforeAll(() => {
     { path: 'cache-source.md', title: 'Cache Source', content: 'Cache source.', tags: [] },
     { path: 'cache-target.md', title: 'Cache Target', content: 'Cache target.', tags: [] },
     {
+      path: 'notes/b/wiki-context.md',
+      title: 'Wiki Context',
+      content:
+        'Other [[../a/duplicate-name]]\n' +
+        'padding '.repeat(60) +
+        '\n| Local [[duplicate-name\\|Label]] |\n',
+      tags: [],
+    },
+    {
       path: 'md-context-source.md',
       title: 'Markdown Context Source',
       content:
@@ -256,6 +265,10 @@ beforeAll(() => {
   upsertLinks('md-target.md', ['all-deep.md']);
   upsertLinks('conflict.md', ['note-a.md']);
   upsertLinks('conflict-parent.md', ['conflict.md']);
+  upsertLinks('notes/b/wiki-context.md', [
+    'notes/a/duplicate-name.md',
+    'notes/b/duplicate-name.md',
+  ]);
 
   upsertMarkdownLinks('note-a.md', ['md-target.md', 'all-shared.md', 'conflict.md']);
   upsertMarkdownLinks('note-b.md', ['all-deep.md']);
@@ -459,6 +472,22 @@ describe('related linkType filtering', () => {
     assert.deepEqual(source?.markdownLinks, ['all-shared.md', 'conflict.md', 'md-target.md']);
     assert.deepEqual(source?.urls, ['https://example.com/note-a']);
     assert.deepEqual(target?.markdownBacklinks, ['note-a.md']);
+  });
+
+  it('uses the right occurrence for same named targets in outgoing and backlink snippets', async () => {
+    const source = 'notes/b/wiki-context.md';
+    const local = 'notes/b/duplicate-name.md';
+    const options = { related: true, depth: 1, snippetLength: 80 };
+    const outgoing = await search(source, { ...options, direction: 'outgoing' });
+    const incoming = await search(local, { ...options, direction: 'backlinks' });
+    const localSnippet = outgoing.find((r) => r.path === local)?.snippet;
+    assert.ok(localSnippet?.includes('Local [[duplicate-name\\|Label]]'));
+    assert.ok(
+      outgoing
+        .find((r) => r.path === 'notes/a/duplicate-name.md')
+        ?.snippet.includes('Other [[../a/duplicate-name]]'),
+    );
+    assert.equal(incoming.find((r) => r.path === source)?.snippet, localSnippet);
   });
 
   it('uses Markdown link context for markdown related snippets', async () => {
