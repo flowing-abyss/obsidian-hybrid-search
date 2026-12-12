@@ -797,18 +797,20 @@ function getContextAroundMatch(
   const contextBudget = Math.max(0, windowSize - matchLength);
   const beforeBudget = Math.floor(contextBudget / 2);
   const afterBudget = contextBudget - beforeBudget;
-  let start = Math.max(0, matchIndex - beforeBudget);
-  let end = Math.min(noteContent.length, matchIndex + matchLength + afterBudget);
+  const matchEnd = matchIndex + matchLength;
+  // Count omission markers against the context budget, never against the link.
+  const prefix = matchIndex > beforeBudget && beforeBudget >= 3 ? '...' : '';
+  const suffix = matchEnd + afterBudget < noteContent.length && afterBudget >= 3 ? '...' : '';
+  let start = Math.max(0, matchIndex - beforeBudget + prefix.length);
+  let end = Math.min(noteContent.length, matchEnd + afterBudget - suffix.length);
 
   if (start > 0) {
     while (start < matchIndex && !/\s/.test(noteContent[start]!)) start++;
   }
   if (end < noteContent.length) {
-    while (end > matchIndex + matchLength && !/\s/.test(noteContent[end - 1]!)) end--;
+    while (end > matchEnd && !/\s/.test(noteContent[end - 1]!)) end--;
   }
 
-  const prefix = start > 0 ? '...' : '';
-  const suffix = end < noteContent.length ? '...' : '';
   return prefix + noteContent.slice(start, end).trim() + suffix;
 }
 
@@ -1178,7 +1180,10 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     // A longer excerpt from the destination would hide the actual source link.
     for (const r of related) {
       if (!r.snippet) r.snippet = fallbackSnippets.get(r.path) ?? '';
-      if (r.snippet.length > snippetLength) r.snippet = r.snippet.slice(0, snippetLength);
+      if (r.snippet.length > snippetLength) {
+        const cutsPair = snippetLength > 0 && r.snippet.codePointAt(snippetLength - 1)! > 0xffff;
+        r.snippet = r.snippet.slice(0, cutsPair ? snippetLength - 1 : snippetLength);
+      }
     }
     related.forEach((r, i) => {
       r.rank = i + 1;

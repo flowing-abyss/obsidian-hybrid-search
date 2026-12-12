@@ -178,6 +178,7 @@ describe('final wiki-link repair catalog', () => {
         'A/Far.md',
         'Longer/Far.md',
         'B/Deep/Child.md',
+        'b/Child.md',
         'A/Child.md',
         'B/École.md'.normalize('NFD'),
         'A/École.md'.normalize('NFD'),
@@ -218,6 +219,22 @@ describe('final wiki-link repair catalog', () => {
       }
     },
   );
+
+  it('prefers the exact spelling of a local file when names differ only by case', () => {
+    for (const file of ['B/TWIN.md', 'B/Twin.md']) {
+      upsertNote({
+        path: file,
+        title: 'Twin',
+        tags: [],
+        content: '',
+        mtime: 1,
+        hash: file,
+        chunks: [],
+      });
+    }
+    assert.deepEqual(resolveWikilinks('[[Twin]]', 'B/source.md'), ['B/Twin.md']);
+    assert.deepEqual(resolveWikilinks('[[Twin]]', 'B/Twin.md'), []);
+  });
 
   it('never redirects a self link or a missing explicit path to another matching basename', () => {
     for (const file of ['A/Twin.md', 'B/Twin.md']) {

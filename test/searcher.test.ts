@@ -91,6 +91,9 @@ beforeAll(() => {
     { path: 'conflict.md', title: 'Conflict', content: 'Conflict target.', tags: [] },
     { path: 'cache-source.md', title: 'Cache Source', content: 'Cache source.', tags: [] },
     { path: 'cache-target.md', title: 'Cache Target', content: 'Cache target.', tags: [] },
+    { path: 'Test.md', title: 'Short link', content: 'Target body', tags: [] },
+    { path: 'tiny.md', title: 'Tiny', content: 'start  [[Test]] 🔥', tags: [] },
+    { path: 'symbol.md', title: 'Symbol', content: '[[Test|🔥]]', tags: [] },
     {
       path: 'notes/b/wiki-context.md',
       title: 'Wiki Context',
@@ -265,6 +268,8 @@ beforeAll(() => {
   upsertLinks('md-target.md', ['all-deep.md']);
   upsertLinks('conflict.md', ['note-a.md']);
   upsertLinks('conflict-parent.md', ['conflict.md']);
+  upsertLinks('tiny.md', ['Test.md']);
+  upsertLinks('symbol.md', ['Test.md']);
   upsertLinks('notes/b/wiki-context.md', [
     'notes/a/duplicate-name.md',
     'notes/b/duplicate-name.md',
@@ -488,6 +493,21 @@ describe('related linkType filtering', () => {
         ?.snippet.includes('Other [[../a/duplicate-name]]'),
     );
     assert.equal(incoming.find((r) => r.path === source)?.snippet, localSnippet);
+  });
+
+  it.each([
+    ['tiny.md', 8, '[[Test]]'],
+    ['tiny.md', 13, '[[Test]]'],
+    ['symbol.md', 8, '[[Test|'],
+  ] as const)('keeps links and Unicode intact in %s with budget %i', async (file, limit, text) => {
+    const options = { related: true, snippetLength: limit };
+    const results = await search(file, { ...options, direction: 'outgoing' });
+    const incoming = await search('Test.md', { ...options, direction: 'backlinks' });
+    const snippet = results.find((r) => r.path === 'Test.md')?.snippet;
+    assert.ok(snippet && snippet.includes(text));
+    assert.ok(snippet.length <= limit);
+    assert.equal(Buffer.from(snippet).toString(), snippet);
+    assert.equal(incoming.find((r) => r.path === file)?.snippet, snippet);
   });
 
   it('uses Markdown link context for markdown related snippets', async () => {
