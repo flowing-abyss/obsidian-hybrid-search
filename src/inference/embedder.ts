@@ -411,17 +411,22 @@ export async function getDocumentTokenPolicy(fallbackContextLength?: number): Pr
   };
 }
 
-const OLLAMA_MAX_CONCURRENCY = 1;
+interface SlotQueue {
+  readonly max: number;
+  active: number;
+  readonly waiting: Array<() => void>;
+}
 
-let activeOllamaRequests = 0;
-const ollamaWaitQueue: Array<() => void> = [];
+function createSlotQueue(max: number): SlotQueue {
+  return { max, active: 0, waiting: [] };
+}
 
-function acquireOllamaSlot(signal?: AbortSignal): Promise<() => void> {
+function acquireSlot(queue: SlotQueue, signal?: AbortSignal): Promise<() => void> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const abort = () => {
-      const index = ollamaWaitQueue.indexOf(acquire);
-      if (index >= 0) ollamaWaitQueue.splice(index, 1);
+      const index = queue.waiting.indexOf(acquire);
+      if (index >= 0) queue.waiting.splice(index, 1);
       reject(signal?.reason instanceof Error ? signal.reason : new Error('Embedding cancelled'));
     };
     const acquire = () => {
@@ -429,15 +434,15 @@ function acquireOllamaSlot(signal?: AbortSignal): Promise<() => void> {
         abort();
         return;
       }
-      if (activeOllamaRequests >= OLLAMA_MAX_CONCURRENCY) {
-        ollamaWaitQueue.push(acquire);
+      if (queue.active >= queue.max) {
+        queue.waiting.push(acquire);
         return;
       }
       signal?.removeEventListener('abort', abort);
-      activeOllamaRequests++;
+      queue.active++;
       resolve(() => {
-        activeOllamaRequests--;
-        ollamaWaitQueue.shift()?.();
+        queue.active--;
+        queue.waiting.shift()?.();
       });
     };
     signal?.addEventListener('abort', abort, { once: true });
@@ -445,10 +450,28 @@ function acquireOllamaSlot(signal?: AbortSignal): Promise<() => void> {
   });
 }
 
+const ollamaSlots = createSlotQueue(1);
+
+function acquireOllamaSlot(signal?: AbortSignal): Promise<() => void> {
+  return acquireSlot(ollamaSlots, signal);
+}
+
+// onnxruntime-node runs each inference synchronously on the main thread, inside a
+// setImmediate callback. Inferences started together all land in one check phase
+// and run back to back, so no timer fires until the last one returns: not the
+// index lease heartbeat, not an HTTP request. A batch of files times their chunks
+// is enough to hold the loop past INDEX_LEASE_MS on a slow or contended CPU, and
+// the owner then discards its own work and rescans forever. One inference at a
+// time costs no throughput (the runs were already serial; ONNX parallelizes
+// inside each run) and gives every run its own event-loop turn.
+const localInferenceSlots = createSlotQueue(1);
+
 /** Reset semaphore state — for tests only */
 export function clearOllamaSemaphore(): void {
-  activeOllamaRequests = 0;
-  ollamaWaitQueue.length = 0;
+  ollamaSlots.active = 0;
+  ollamaSlots.waiting.length = 0;
+  localInferenceSlots.active = 0;
+  localInferenceSlots.waiting.length = 0;
   localPipeline = null;
   localPipelinePromise = null;
   contextLengthPromise = undefined;
@@ -1056,10 +1079,18 @@ async function embedLocal(
     const batch = texts.slice(i, i + config.batchSize);
     const batchResults = await Promise.allSettled(
       batch.map(async (text) => {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- @huggingface/transformers has no TypeScript types for pipeline output
-        const output = await pipeline(text, { pooling: 'mean', normalize: true });
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-        return new Float32Array(output.data);
+        const release = await withEmbeddingSignal(signal, (slotSignal) =>
+          acquireSlot(localInferenceSlots, slotSignal),
+        );
+        try {
+          signal?.throwIfAborted();
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- @huggingface/transformers has no TypeScript types for pipeline output
+          const output = await pipeline(text, { pooling: 'mean', normalize: true });
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+          return new Float32Array(output.data);
+        } finally {
+          release();
+        }
       }),
     );
     signal?.throwIfAborted();
