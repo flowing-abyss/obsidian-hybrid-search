@@ -25,7 +25,7 @@ beforeEach(() => {
       path: name,
       title: name,
       tags: ['seed'],
-      content: 'Body',
+      content: name === 'a.md' ? 'See [[b]]' : 'Body',
       mtime: 1,
       hash: name,
       chunks: [],

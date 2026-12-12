@@ -60,6 +60,11 @@ export function parseInlineTags(content: string): string[] {
 
 export function parseWikilinks(content: string): string[] {
   const seen = new Set<string>();
+  for (const { target } of wikilinkOccurrences(content)) seen.add(target);
+  return [...seen];
+}
+
+export function* wikilinkOccurrences(content: string) {
   let index = 0;
   while (index < content.length) {
     const start = content.indexOf('[[', index);
@@ -70,12 +75,13 @@ export function parseWikilinks(content: string): string[] {
     const inner = content.slice(start + 2, end);
     const pipeIndex = inner.indexOf('|');
     const headingIndex = inner.indexOf('#');
-    const targetEnd = minPositiveIndex(pipeIndex, headingIndex, inner.length);
+    let targetEnd = minPositiveIndex(pipeIndex, headingIndex, inner.length);
+    // Inside a Markdown table the alias separator is written as \|.
+    if (targetEnd === pipeIndex && inner[pipeIndex - 1] === '\\') targetEnd--;
     const target = inner.slice(0, targetEnd).trim();
-    if (target) seen.add(target);
+    if (target) yield { target, start, end: end + 2 };
     index = end + 2;
   }
-  return [...seen];
 }
 
 function minPositiveIndex(first: number, second: number, fallback: number): number {
