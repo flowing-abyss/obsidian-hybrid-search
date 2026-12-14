@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 // Harness adapters import this same runner through relative helper aliases.
 // Physical module paths differ for POSIX symlinks and Windows hardlinks.
 const launcher = path.join(findAiRoot(fileURLToPath(import.meta.url)), 'codegraph.mjs');
-const PROMPT_HOOK_TIMEOUT_MS = 30_000;
+export const PROMPT_HOOK_TIMEOUT_MS = 30_000;
 function findAiRoot(fromPath) {
   let dir = path.dirname(fromPath);
   while (path.basename(dir) !== '.ai') {

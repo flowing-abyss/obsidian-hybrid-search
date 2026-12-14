@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'nod
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { PROMPT_HOOK_TIMEOUT_MS } from '../scripts/codegraph-prompt.mjs';
 import {
   aiRoot,
   checkout,
@@ -12,14 +13,20 @@ import {
   nativePackage,
   platformName,
 } from './codegraph-fixture.mjs';
-const run = (root, args = ['--version'], payload, env = {}) =>
-  spawnSync(process.execPath, [path.join(root, '.ai/codegraph.mjs'), ...args], {
+function run(root, args = ['--version'], payload, { env, preload } = {}) {
+  const nodeArgs = preload ? ['--import', pathToFileURL(preload).href] : [];
+  const launcher = path.join(root, '.ai/codegraph.mjs');
+  const result = spawnSync(process.execPath, [...nodeArgs, launcher, ...args], {
     cwd: root,
     encoding: 'utf8',
     input: payload === undefined ? undefined : JSON.stringify(payload),
     env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: '1', ...env },
-    timeout: 5000,
+    // Prompt isolation includes starting the bundled runtime, just like the adapter.
+    timeout: args[0] === 'prompt-hook' ? PROMPT_HOOK_TIMEOUT_MS : 5000,
   });
+  assert.ifError(result.error);
+  return result;
+}
 function nested(t, parent) {
   const donor = checkout(t),
     root = path.join(parent, '.worktrees/task');
@@ -42,7 +49,7 @@ test('actual npm shim cannot use a preexisting global bundle cache', (t) => {
   const cache = path.join(root, 'cache'),
     bundle = path.join(cache, 'bundles', `${process.platform}-${process.arch}-1.6.2`);
   nativePackage(root, "console.log('GLOBAL CACHE');", '1.6.2', bundle);
-  const result = run(root, ['--version'], undefined, { CODEGRAPH_INSTALL_DIR: cache });
+  const result = run(root, ['--version'], undefined, { env: { CODEGRAPH_INSTALL_DIR: cache } });
   assert.equal(result.status, 1, result.stdout);
   assert.equal(result.stdout, '');
 });
@@ -129,7 +136,7 @@ test('valid local subdirectory payload is pinned to checkout root despite ambien
     root,
     ['prompt-hook'],
     { prompt: 'How does search architecture work?', cwd: path.join(root, 'src') },
-    { CODEGRAPH_DIR: 'other-index' },
+    { env: { CODEGRAPH_DIR: 'other-index' } },
   );
   assert.equal(result.status, 0, result.stderr);
   const context = JSON.parse(result.stdout);
@@ -189,15 +196,11 @@ import {syncBuiltinESMExports} from 'node:module';
 fs.realpathSync = Object.assign((file) => file, {native: fs.realpathSync.native});
 syncBuiltinESMExports();`,
   );
-  const result = spawnSync(
-    process.execPath,
-    ['--import', pathToFileURL(preload).href, path.join(root, '.ai/codegraph.mjs'), 'prompt-hook'],
-    {
-      cwd: root,
-      encoding: 'utf8',
-      input: JSON.stringify({ cwd: alias, prompt: 'How does search work?' }),
-      timeout: 5000,
-    },
+  const result = run(
+    root,
+    ['prompt-hook'],
+    { cwd: alias, prompt: 'How does search work?' },
+    { preload },
   );
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.trim(), 'the same checkout must not be rejected through a path alias');
