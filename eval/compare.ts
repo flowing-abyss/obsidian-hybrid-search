@@ -2,7 +2,7 @@
  * eval/compare.ts — A/B comparison of two eval result JSON files.
  *
  * Usage:
- *   npm run eval:compare -- eval/results/baseline.json eval/results/after-s9.json
+ *   npm run eval:compare -- eval/results/baseline.json eval/results/after-s9.json [--per-query]
  */
 
 import fs from 'node:fs';
@@ -33,12 +33,15 @@ interface EvalResult {
   meta: EvalMeta;
   summary: AggregatedMetrics;
   by_category: Record<string, AggregatedMetrics>;
-  per_query: {
-    id: string;
-    query: string;
-    category: string;
-    ndcg_5: number;
-  }[];
+  per_query: PerQueryResult[];
+}
+
+interface PerQueryResult {
+  id: string;
+  query: string;
+  category: string;
+  ndcg_5: number;
+  hit_3?: boolean;
 }
 
 function loadResult(filePath: string): EvalResult {
@@ -69,10 +72,104 @@ function row(label: string, a: number, b: number, labelWidth = 12): string {
   return `${pad(label, labelWidth)}   ${fmt(a)}      ${fmt(b)}      ${delta(a, b)}`;
 }
 
+function reportPerQuery(a: EvalResult, b: EvalResult): void {
+  console.log('\nPer-query diagnostics (stored Hit@3 and nDCG@5):');
+  if (a.meta.k !== b.meta.k || a.meta.k < 3 || b.meta.k < 3) {
+    console.log('  Unavailable: incompatible evaluation cutoffs.');
+    return;
+  }
+  if (a.meta.golden_set !== b.meta.golden_set) {
+    console.log(
+      '  Warning: golden-set paths differ; equivalent relevance labels are not established.',
+    );
+  }
+  if (!Array.isArray(a.per_query) || !Array.isArray(b.per_query)) {
+    console.log('  Unavailable: missing per-query results.');
+    return;
+  }
+
+  const index = (rows: PerQueryResult[]): Map<string, PerQueryResult> => {
+    const byId = new Map<string, PerQueryResult>();
+    for (const row of rows) {
+      if (typeof row.id !== 'string' || !row.id || byId.has(row.id)) {
+        throw new Error('missing or duplicate query ID');
+      }
+      byId.set(row.id, row);
+    }
+    return byId;
+  };
+
+  let left: Map<string, PerQueryResult>;
+  let right: Map<string, PerQueryResult>;
+  try {
+    left = index(a.per_query);
+    right = index(b.per_query);
+  } catch (error) {
+    console.log(`  Unavailable: ${(error as Error).message}.`);
+    return;
+  }
+
+  const gains: string[] = [];
+  const losses: string[] = [];
+  const changes: string[] = [];
+  const incompatible: string[] = [];
+  const missing: string[] = [];
+  let matched = 0;
+  for (const id of [...new Set([...left.keys(), ...right.keys()])].sort((x, y) =>
+    x.localeCompare(y),
+  )) {
+    const before = left.get(id);
+    const after = right.get(id);
+    if (!before || !after) {
+      missing.push(id);
+      continue;
+    }
+    if (
+      typeof before.query !== 'string' ||
+      typeof before.category !== 'string' ||
+      before.query !== after.query ||
+      before.category !== after.category ||
+      typeof before.hit_3 !== 'boolean' ||
+      typeof after.hit_3 !== 'boolean' ||
+      !Number.isFinite(before.ndcg_5) ||
+      !Number.isFinite(after.ndcg_5)
+    ) {
+      incompatible.push(id);
+      continue;
+    }
+    matched++;
+    if (!before.hit_3 && after.hit_3) gains.push(id);
+    if (before.hit_3 && !after.hit_3) losses.push(id);
+    if (before.hit_3 === after.hit_3 && before.ndcg_5 !== after.ndcg_5) {
+      changes.push(`${id}: ${fmt(before.ndcg_5)} → ${fmt(after.ndcg_5)}`);
+    }
+  }
+  const show = (label: string, ids: string[]) =>
+    console.log(`  ${label} (${ids.length}): ${ids.join(', ') || 'none'}`);
+
+  console.log(
+    `  Comparable paired rows: ${matched}/${new Set([...left.keys(), ...right.keys()]).size}`,
+  );
+  if (
+    missing.length ||
+    incompatible.length ||
+    matched !== a.meta.golden_set_size ||
+    matched !== b.meta.golden_set_size
+  ) {
+    console.log('  Warning: incomplete or incompatible coverage; counts are for paired rows only.');
+  }
+  show('Missing from one run', missing);
+  show('Incompatible identity or metrics', incompatible);
+  show('Hit@3 gains', gains);
+  show('Hit@3 losses', losses);
+  show('Unchanged Hit@3, changed nDCG@5', changes);
+  console.log('  Diagnostic only: these changes do not establish cause or alter CI gates.');
+}
+
 function main(): void {
   const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
   if (args.length < 2) {
-    console.error('Usage: npm run eval:compare -- <baseline.json> <after.json>');
+    console.error('Usage: npm run eval:compare -- <baseline.json> <after.json> [--per-query]');
     process.exit(1);
   }
 
@@ -111,16 +208,27 @@ function main(): void {
   if (allCategories.size > 0) {
     console.log();
     console.log('By category (nDCG@5):');
+    const gains = [...allCategories].map((cat) => {
+      const before = a.by_category[cat]?.ndcg_5;
+      const after = b.by_category[cat]?.ndcg_5;
+      return before === undefined || after === undefined ? -Infinity : after - before;
+    });
+    const biggestGain = Math.max(...gains);
     for (const cat of allCategories) {
-      const catA = a.by_category[cat]?.ndcg_5 ?? 0;
-      const catB = b.by_category[cat]?.ndcg_5 ?? 0;
+      const catA = a.by_category[cat]?.ndcg_5;
+      const catB = b.by_category[cat]?.ndcg_5;
+      if (catA === undefined || catB === undefined) {
+        console.log(`  ${pad(cat, 14)} unavailable (missing category in one run)`);
+        continue;
+      }
       const d = catB - catA;
       const sign = d >= 0 ? '+' : '';
-      const marker = Math.abs(d) >= 0.01 ? '  ✓ biggest gain' : '';
+      const marker = d >= 0.01 && Math.abs(d - biggestGain) < 1e-12 ? '  ✓ biggest gain' : '';
       console.log(`  ${pad(cat, 14)} ${fmt(catA)} → ${fmt(catB)}  ${sign}${d.toFixed(3)}${marker}`);
     }
   }
 
+  if (process.argv.includes('--per-query')) reportPerQuery(a, b);
   console.log();
 }
 
