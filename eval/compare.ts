@@ -79,7 +79,9 @@ function reportPerQuery(a: EvalResult, b: EvalResult): void {
     return;
   }
   if (a.meta.golden_set !== b.meta.golden_set) {
-    console.log('  Warning: golden-set paths differ; equivalent relevance labels are not established.');
+    console.log(
+      '  Warning: golden-set paths differ; equivalent relevance labels are not established.',
+    );
   }
   if (!Array.isArray(a.per_query) || !Array.isArray(b.per_query)) {
     console.log('  Unavailable: missing per-query results.');
@@ -113,7 +115,9 @@ function reportPerQuery(a: EvalResult, b: EvalResult): void {
   const incompatible: string[] = [];
   const missing: string[] = [];
   let matched = 0;
-  for (const id of [...new Set([...left.keys(), ...right.keys()])].sort()) {
+  for (const id of [...new Set([...left.keys(), ...right.keys()])].sort((x, y) =>
+    x.localeCompare(y),
+  )) {
     const before = left.get(id);
     const after = right.get(id);
     if (!before || !after) {
@@ -143,7 +147,9 @@ function reportPerQuery(a: EvalResult, b: EvalResult): void {
   const show = (label: string, ids: string[]) =>
     console.log(`  ${label} (${ids.length}): ${ids.join(', ') || 'none'}`);
 
-  console.log(`  Comparable paired rows: ${matched}/${new Set([...left.keys(), ...right.keys()]).size}`);
+  console.log(
+    `  Comparable paired rows: ${matched}/${new Set([...left.keys(), ...right.keys()]).size}`,
+  );
   if (
     missing.length ||
     incompatible.length ||
