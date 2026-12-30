@@ -184,6 +184,17 @@ npm run eval:compare -- \
 
 The comparison reports both values and their delta. A change of at least `0.01` is highlighted, but the number of queries and the affected categories still determine whether the result is meaningful.
 
+Add `--per-query` to list the queries behind an unchanged average:
+
+```bash
+npm run eval:compare -- \
+  eval/results/before-change.json \
+  eval/results/after-change.json \
+  --per-query
+```
+
+It lists Hit@3 gains and losses, plus nDCG@5 changes where Hit@3 stayed the same. Only pairs with the same query, category, scope, and expected paths are counted. Older results without expected paths are compared with a warning. The report is diagnostic and does not change CI.
+
 ## Specialized workflows
 
 [Speed benchmarks](SPEED.md) cover CLI wall time and in-process profiling. The [OHS and qmd comparison](COMPARISON.md) contains the complete cross-tool reproduction procedure.
