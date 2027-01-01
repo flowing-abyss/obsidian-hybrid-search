@@ -4,13 +4,7 @@ import { asciiSnippet } from './prefix-snippet.js';
 
 // SQLite may prefer a later window containing more distinct terms.
 // Locate its marked hits, discounting the delimiters on earlier pages.
-function windowOffset(
-  marked: string,
-  snippet: string,
-  start: string,
-  end: string,
-  paged: boolean,
-): number {
+function windowOffset(marked: string, snippet: string, start: string, end: string): number {
   const window = snippet.replace(/^\.\.\.|\.\.\.$/g, '');
   const index = marked.indexOf(window);
   if (index < 0 || !window.includes(start)) return -1;
@@ -20,7 +14,6 @@ function windowOffset(
     const close = marked.indexOf(end, pos + start.length);
     if (close < 0) break;
     if (pos >= index) {
-      if (!paged) return pos - removed;
       if (first < 0) first = pos - removed;
       const hit = marked.slice(pos, close + end.length);
       if (marked.indexOf(hit) === marked.lastIndexOf(hit)) return pos - removed;
@@ -37,6 +30,7 @@ function firstHit(text: string, snippet: string, start: string, end: string) {
   const window = snippet.replace(/^\.\.\.|\.\.\.$/g, '');
   const hit = window.indexOf(start);
   if (hit < 0) return -1;
+  if (!snippet.startsWith('...')) return hit;
   const plain = window.replaceAll(start, '').replaceAll(end, '');
   const pos = text.indexOf(plain);
   // A repeated plain window may begin inside an unrelated token. Ask FTS
@@ -103,7 +97,23 @@ function createRenderer() {
       const offset = locate ? undefined : firstHit(text, snippet, start, end);
       if (offset !== undefined) return { snippet, offset };
       const marked = highlight.get(start, end, id, query) as string | undefined;
-      return { snippet, offset: marked ? windowOffset(marked, snippet, start, end, locate) : -1 };
+      if (!marked) return { snippet, offset: -1 };
+      if (locate) return { snippet, offset: windowOffset(marked, snippet, start, end) };
+
+      // Even the marked window can recur with a different sentence bonus.
+      // FTS5 scores token positions from the index. Prefix each highlighted
+      // token in the temporary view with its UTF-16 position, preserving
+      // token counts and sentence boundaries. Never expose the tagged text.
+      let removed = 0;
+      current = marked.replaceAll(end, '').replaceAll(start, (_match, pos: number) => {
+        const at = pos - removed;
+        removed += start.length;
+        return `q${at}q`;
+      });
+      const tagged = render.get(start, end, tokens, id, query) as string;
+      const from = tagged.indexOf(start) + start.length;
+      const position = /^q(\d+)q/.exec(tagged.slice(from));
+      return { snippet, offset: position ? Number(position[1]) : -1 };
     } finally {
       current = null;
       if (size > budget) clear();

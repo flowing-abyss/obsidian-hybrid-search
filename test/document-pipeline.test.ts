@@ -426,33 +426,39 @@ it('renders successive long-document hits without reinserting the body or re-rea
   }
 });
 
-it('disambiguates identical plain windows by token boundaries and preserves Unicode preview limits', async () => {
-  const window = 'клуб x x клуб x x x x x x';
-  const first = '# 1\n' + 'x '.repeat(20) + 'z' + window + ' for all\n';
-  const second = '# 2\n' + 'x '.repeat(12) + 'end. ' + window + ' other more words';
-  const content = first + second;
-  storage.upsertSearchNote({
-    path: 'tokens.md',
-    title: 'Tokens',
-    hash: '',
-    mtime: 1,
-    tags: [],
-    content,
-    chunks: [
-      { text: first, embedding: null, headingPath: '# 1', charStart: 0, charEnd: first.length },
-      {
-        text: second,
-        embedding: null,
-        headingPath: '# 2',
-        charStart: first.length,
-        charEnd: content.length,
-      },
-    ],
-  });
-  const options = { mode: 'fulltext' as const, anchors: true, snippetLength: 40 };
-  const [hit] = await search('клуб', options);
-  assert.equal(hit?.previewAnchors?.[0]?.headingPath, '# 2');
-  assert.equal(hit?.previewAnchors?.[0]?.charStart, first.length);
+it.each(['клуб x x клуб x x x x x x', 'ay x x клуб x x x x x x'])(
+  'disambiguates repeated windows by token boundaries (%s)',
+  async (window) => {
+    const first = '# 1\n' + 'x '.repeat(20) + 'z' + window + ' for all\n';
+    const second = '# 2\n' + 'x '.repeat(12) + 'end. ' + window + ' other more words';
+    const content = first + second;
+    storage.upsertSearchNote({
+      path: 'tokens.md',
+      title: 'Tokens',
+      hash: '',
+      mtime: 1,
+      tags: [],
+      content,
+      chunks: [
+        { text: first, embedding: null, headingPath: '# 1', charStart: 0, charEnd: first.length },
+        {
+          text: second,
+          embedding: null,
+          headingPath: '# 2',
+          charStart: first.length,
+          charEnd: content.length,
+        },
+      ],
+    });
+    const options = { mode: 'fulltext' as const, anchors: true, snippetLength: 40 };
+    const [hit] = await search('клуб', options);
+    assert.equal(hit?.previewAnchors?.[0]?.headingPath, '# 2');
+    assert.equal(hit?.previewAnchors?.[0]?.charStart, first.length);
+  },
+);
+
+it('preserves Unicode limits for title-only and alias-only matches', async () => {
+  const options = { mode: 'fulltext' as const, anchors: true };
   const titleOnly = 'a '.repeat(23) + '🌷 title';
   storage.upsertSearchNote({
     path: 'flower.md',
