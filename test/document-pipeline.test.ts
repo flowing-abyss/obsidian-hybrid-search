@@ -425,3 +425,103 @@ it('renders successive long-document hits without reinserting the body or re-rea
     reads.mockRestore();
   }
 });
+
+it('disambiguates identical plain windows by token boundaries and preserves Unicode preview limits', async () => {
+  const window = 'клуб x x клуб x x x x x x';
+  const first = '# 1\n' + 'x '.repeat(20) + 'z' + window + ' for all\n';
+  const second = '# 2\n' + 'x '.repeat(12) + 'end. ' + window + ' other more words';
+  const content = first + second;
+  storage.upsertSearchNote({
+    path: 'tokens.md',
+    title: 'Tokens',
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content,
+    chunks: [
+      { text: first, embedding: null, headingPath: '# 1', charStart: 0, charEnd: first.length },
+      {
+        text: second,
+        embedding: null,
+        headingPath: '# 2',
+        charStart: first.length,
+        charEnd: content.length,
+      },
+    ],
+  });
+  const options = { mode: 'fulltext' as const, anchors: true, snippetLength: 40 };
+  const [hit] = await search('клуб', options);
+  assert.equal(hit?.previewAnchors?.[0]?.headingPath, '# 2');
+  assert.equal(hit?.previewAnchors?.[0]?.charStart, first.length);
+  const titleOnly = 'a '.repeat(23) + '🌷 title';
+  storage.upsertSearchNote({
+    path: 'flower.md',
+    title: 'Tulip',
+    aliases: ['Bright'],
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content: titleOnly,
+    chunks: [{ text: titleOnly, embedding: null }],
+  });
+  for (const word of ['Tulip', 'Bright']) {
+    const [preview] = await search(word, { ...options, snippetLength: 47 });
+    assert.ok(preview?.snippet);
+    assert.equal(preview.snippet, Buffer.from(preview.snippet).toString());
+  }
+});
+
+it('keeps the last semantic preview at score zero and the first model input across reformulations', async () => {
+  const a = '# First\nNorthneedle. ' + 'a text about birds for the introduction '.repeat(5) + '\n';
+  const b = '# Second\nResult for the last semantic phrase. ' + 'more text. '.repeat(15) + '\n';
+  for (const name of ['bird', 'finch'])
+    storage.upsertSearchNote({
+      path: name + '.md',
+      title: name,
+      hash: '',
+      mtime: 1,
+      tags: [],
+      content: a + b,
+      chunks: [
+        {
+          text: a,
+          embedding: new Float32Array([1, 0, 0, 0]),
+          headingPath: '# First',
+          charStart: 0,
+          charEnd: a.length,
+        },
+        {
+          text: b,
+          embedding: new Float32Array([0.5, Math.sqrt(0.75), 0, 0]),
+          headingPath: '# Second',
+          charStart: a.length,
+          charEnd: a.length + b.length,
+        },
+      ],
+    });
+  const query = vi
+    .spyOn(model, 'embed')
+    .mockResolvedValueOnce([new Float32Array([1, 0, 0, 0])])
+    .mockResolvedValueOnce([new Float32Array([-1, 0, 0, 0])]);
+  const { reranker } = await import('../src/inference/reranker.js');
+  const score = vi.spyOn(reranker, 'scoreAll').mockResolvedValue([1, 0]);
+  try {
+    const [hit] = await search('Northneedle', {
+      mode: 'hybrid',
+      queries: ['Northneedle', 'Southneedle'],
+      rerank: true,
+      anchors: true,
+      snippetLength: 55,
+    });
+    assert.equal(hit?.scores.semantic, 0);
+    assert.deepEqual(
+      hit.previewAnchors?.map((x) => x.headingPath),
+      ['# Second', '# First'],
+    );
+    assert.ok(hit.snippet.includes('last semantic phrase'));
+    assert.equal(score.mock.calls[0]?.[1][0]?.chunkText, a);
+  } finally {
+    query.mockRestore();
+    score.mockRestore();
+  }
+});

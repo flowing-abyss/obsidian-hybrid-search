@@ -4,7 +4,13 @@ import { asciiSnippet } from './prefix-snippet.js';
 
 // SQLite may prefer a later window containing more distinct terms.
 // Locate its marked hits, discounting the delimiters on earlier pages.
-function windowOffset(marked: string, snippet: string, start: string, end: string): number {
+function windowOffset(
+  marked: string,
+  snippet: string,
+  start: string,
+  end: string,
+  paged: boolean,
+): number {
   const window = snippet.replace(/^\.\.\.|\.\.\.$/g, '');
   const index = marked.indexOf(window);
   if (index < 0 || !window.includes(start)) return -1;
@@ -14,6 +20,7 @@ function windowOffset(marked: string, snippet: string, start: string, end: strin
     const close = marked.indexOf(end, pos + start.length);
     if (close < 0) break;
     if (pos >= index) {
+      if (!paged) return pos - removed;
       if (first < 0) first = pos - removed;
       const hit = marked.slice(pos, close + end.length);
       if (marked.indexOf(hit) === marked.lastIndexOf(hit)) return pos - removed;
@@ -30,8 +37,12 @@ function firstHit(text: string, snippet: string, start: string, end: string) {
   const window = snippet.replace(/^\.\.\.|\.\.\.$/g, '');
   const hit = window.indexOf(start);
   if (hit < 0) return -1;
-  const pos = text.indexOf(window.replaceAll(start, '').replaceAll(end, ''));
-  return pos < 0 ? -1 : pos + hit;
+  const plain = window.replaceAll(start, '').replaceAll(end, '');
+  const pos = text.indexOf(plain);
+  // A repeated plain window may begin inside an unrelated token. Ask FTS
+  // for the original token boundaries only in that ambiguous case.
+  if (pos < 0 || text.indexOf(plain, pos + 1) >= 0) return;
+  return pos + hit;
 }
 
 // Contentless FTS returns NULL for snippet(). Use the same tokenizer and
@@ -73,7 +84,9 @@ function createRenderer() {
   ) {
     const key = JSON.stringify([hash, row.title, row.aliases]);
     const length = text.length + key.length;
-    const budget = 2 * 1024 * 1024;
+    // Keep the same bounded working set as the burst of verified
+    // projections. Only token positions live here, never Markdown.
+    const budget = 6 * 1024 * 1024;
     let id = positions.get(key);
     if (id === undefined) {
       if (positions.size >= 128 || size + length > budget) clear();
@@ -86,17 +99,11 @@ function createRenderer() {
     }
     current = text;
     try {
-      const snippet = render.get(start, end, tokens, id, query) as string | undefined;
-      const marked = locate
-        ? (highlight.get(start, end, id, query) as string | undefined)
-        : undefined;
-      return {
-        snippet: snippet ?? '',
-        offset:
-          marked && snippet
-            ? windowOffset(marked, snippet, start, end)
-            : firstHit(text, snippet ?? '', start, end),
-      };
+      const snippet = (render.get(start, end, tokens, id, query) as string | undefined) ?? '';
+      const offset = locate ? undefined : firstHit(text, snippet, start, end);
+      if (offset !== undefined) return { snippet, offset };
+      const marked = highlight.get(start, end, id, query) as string | undefined;
+      return { snippet, offset: marked ? windowOffset(marked, snippet, start, end, locate) : -1 };
     } finally {
       current = null;
       if (size > budget) clear();

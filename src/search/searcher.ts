@@ -154,7 +154,7 @@ export interface SearchOptions {
 
 interface RawResult {
   loadVector?: (result: RawResult) => void;
-  previewVector?: (result: RawResult) => void;
+  previewVector?: { load: (result: RawResult) => void; last: boolean };
   loadLexical?: (result: RawResult) => void;
 
   location?: import('../storage/search-queries.js').PageMatch;
@@ -315,14 +315,20 @@ export function searchBm25(
         score,
         scores: { bm25: score },
         loadLexical: (result) => {
-          if ((!snippetLength || result.scores.semantic) && !buildAnchors) return;
+          // A zero semantic score can still supply the last preview when
+          // only an earlier reformulation matched the lexical index.
+          const keepVector = result.scores.semantic || result.previewVector?.last;
+          if ((!snippetLength || keepVector) && !buildAnchors) return;
           const { snippet, location, offset } = row.render();
           if (location) result.location = location;
           const clean = stripSnippetMarkers(snippet, SNIPPET_MARK_START, SNIPPET_MARK_END);
           // A title or alias hit has no marked body token. Keep its verified
           // opening preview as the navigation target.
-          const data = snippet ? snippetChunk(row.path, Math.max(0, offset)) : undefined;
-          if (!result.scores.semantic) {
+          const data =
+            offset >= 0 || (snippet && !snippet.includes(SNIPPET_MARK_START))
+              ? snippetChunk(row.path, Math.max(0, offset))
+              : undefined;
+          if (!keepVector) {
             const heading = snippetLength && data?.headingPath ? data.headingPath + '\n' : '';
             result.snippet = heading + clean;
             // Keep the full original input for the reranker. The display cap is
@@ -369,11 +375,11 @@ function loadMatches(results: RawResult[], reranking = false) {
     if (result.previewVector) {
       if (reranking) result.loadVector?.(result);
       const firstText = result.chunkText;
-      result.previewVector(result);
+      result.previewVector.load(result);
       result.chunkText = firstText;
-      delete result.previewVector;
     } else result.loadVector?.(result);
     result.loadLexical?.(result);
+    delete result.previewVector;
     delete result.loadVector;
     delete result.loadLexical;
   }
@@ -658,10 +664,12 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
       if (existing) {
         existing.rrfScore += rrfScore;
         if (result.scores.semantic !== undefined) {
-          existing.result.previewVector = result.loadVector;
+          if (result.loadVector)
+            existing.result.previewVector = { load: result.loadVector, last: true };
           existing.result.scores.semantic = result.scores.semantic;
         }
         if (result.scores.bm25 !== undefined) {
+          if (existing.result.previewVector) existing.result.previewVector.last = false;
           existing.result.loadLexical = result.loadLexical;
           existing.result.scores.bm25 = result.scores.bm25;
         }
@@ -703,8 +711,8 @@ function getSnippetFallbacks(notePaths: string[], maxChars: number): Map<string,
 
   return new Map(
     rows.map((row) => {
-      const contentSnippet = row.content ? row.content.slice(0, maxChars).trim() : '';
-      const titleSnippet = row.title ? row.title.slice(0, maxChars).trim() : '';
+      const contentSnippet = row.content ? capSnippet(row.content, maxChars, undefined).trim() : '';
+      const titleSnippet = row.title ? capSnippet(row.title, maxChars, undefined).trim() : '';
       return [row.path, contentSnippet || titleSnippet];
     }),
   );
