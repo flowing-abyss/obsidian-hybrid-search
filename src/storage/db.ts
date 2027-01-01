@@ -10,6 +10,7 @@ import { config } from '../runtime/config.js';
 import { withSqliteNativeBinding } from '../runtime/sqlite-binding.js';
 import { getIgnoreSignature, isIgnored } from '../vault/ignore.js';
 import {
+  clearReadBurst,
   digest,
   fragmentText,
   installProjectionInput,
@@ -740,6 +741,7 @@ export function getDb(): DB {
 
 export function closeDb(): void {
   if (!_db) return;
+  clearReadBurst();
   closeRenderer();
   _db.close();
   _db = null;

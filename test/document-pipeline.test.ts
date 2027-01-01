@@ -267,3 +267,23 @@ it('opens only final hybrid hits after fusion when no reranking is requested', a
     query.mockRestore();
   }
 });
+
+it('isolates repeated FTS terms by row, including after resetting the scratch index', async () => {
+  const { renderMatch } = await import('../src/storage/snippets.js');
+  const { digest } = await import('../src/storage/document-text.js');
+  for (let i = 0; i < 140; i++) {
+    const text = 'word '.repeat(i + 1) + 'distinct' + i + ' samephrase.';
+    const result = renderMatch(
+      { title: '', aliases: null },
+      digest(text),
+      text,
+      'samephrase',
+      '[',
+      ']',
+      6,
+      true,
+    );
+    assert.equal(result.offset, text.indexOf('samephrase'));
+    assert.ok(result.snippet.endsWith('distinct' + i + ' [samephrase].'), result.snippet);
+  }
+});

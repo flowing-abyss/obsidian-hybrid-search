@@ -56,10 +56,11 @@ export function prepareBm25Rows(
     stmt.all(ftsQuery, ...filter.params, limit).map((row) => ({
       ...row,
       render: () => {
-        const { text } = documentText(db, row.path);
+        const { text, hash } = documentText(db, row.path);
         if (text === null) return { snippet: '', location: undefined };
         const { snippet, offset } = renderMatch(
           row,
+          hash,
           text,
           ftsQuery,
           markStart,
@@ -296,12 +297,15 @@ export function readFragment(row: FragmentRow) {
   return fragmentText(getDb(), row);
 }
 
-export function readSnippetContents(uniquePaths: string[]) {
+export function readSnippetContents(uniquePaths: string[], maxChars: number) {
   const db = getDb();
   const rows = db
-    .prepare(`SELECT path,title FROM notes WHERE path IN (${uniquePaths.map(() => '?').join(',')})`)
-    .all(...uniquePaths) as { path: string; title: string }[];
+    .prepare(
+      `SELECT path,title,excerpt FROM notes WHERE path IN (${uniquePaths.map(() => '?').join(',')})`,
+    )
+    .all(...uniquePaths) as { path: string; title: string; excerpt: string }[];
   return rows.map((row) => {
+    if (row.excerpt.length >= maxChars) return { ...row, content: row.excerpt };
     const value = documentText(db, row.path);
     return { ...row, content: value.text ?? value.excerpt };
   });

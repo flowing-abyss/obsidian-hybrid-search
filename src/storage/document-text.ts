@@ -12,7 +12,7 @@ export function digest(text: string): string {
 
 export function preview(content: string): string {
   const limit = Math.min(300, Math.floor(content.length / 2));
-  return content.slice(0, content.codePointAt(limit - 1)! > 0xffff ? limit - 1 : limit).trim();
+  return content.slice(0, content.codePointAt(limit - 1)! > 0xffff ? limit - 1 : limit);
 }
 
 // Only the synchronous write may expose its projection to the two FTS triggers.
@@ -42,6 +42,7 @@ interface Snapshot {
   excerpt: string;
 }
 interface Projection {
+  hash: string;
   text: string | null;
   excerpt: string;
 }
@@ -77,32 +78,71 @@ function restore(body: string, parts: string | null): string {
     .join('');
 }
 
+// Coalesce a short burst of requests (e.g. search-as-you-type). No raw
+// files, failed reads or custom sources survive their request. Drop the whole
+// batch on the timer even when the process stays idle.
+const burst = new Map<string, string>();
+let units = 0;
+let expiry: NodeJS.Timeout | undefined;
+export function clearReadBurst() {
+  if (expiry) clearTimeout(expiry);
+  expiry = undefined;
+  burst.clear();
+  units = 0;
+}
+function remember(key: string, text: string) {
+  if (text.length > 256 * 1024) return;
+  if (burst.size >= 32 || units + text.length > 2 * 1024 * 1024) clearReadBurst();
+  expiry ??= setTimeout(clearReadBurst, 2000).unref();
+  burst.set(key, text);
+  units += text.length;
+}
+
 function verifiedText(reads: Reads, path: string, row: Snapshot) {
   if (reads.resolve) return reads.resolve(path, row.hash);
   const current = reads.files.read(path);
   if (current === null || digest(current) !== row.hash) return null;
   return restore(current.slice(row.body_start), row.parts);
 }
+const snapshots = new WeakMap<DB, Database.Statement<[string], Snapshot>>();
+function snapshot(db: DB, path: string) {
+  let read = snapshots.get(db);
+  if (!read) {
+    read = db.prepare<[string], Snapshot>(
+      'SELECT hash,content_hash,body_start,parts,excerpt FROM notes WHERE path=?',
+    );
+    snapshots.set(db, read);
+  }
+  return read.get(path);
+}
 export function documentText(db: DB, path: string): Projection {
   const reads = scope.getStore();
   if (!reads) return withDocumentReads(() => documentText(db, path));
   const prior = reads.cache.get(path);
   if (prior) return prior;
-  const row = db
-    .prepare('SELECT hash,content_hash,body_start,parts,excerpt FROM notes WHERE path=?')
-    .get(path) as Snapshot | undefined;
-  if (!row) return { text: null, excerpt: '' };
+  const row = snapshot(db, path);
+  if (!row) return { text: null, excerpt: '', hash: '' };
   let text: string | null = null;
   try {
     const fingerprint = reads.files.fingerprint(path);
-    const candidate = verifiedText(reads, path, row);
-    if (candidate !== null && digest(candidate) === row.content_hash) text = candidate;
+    const key =
+      !reads.resolve && fingerprint
+        ? JSON.stringify([path, row.hash, row.content_hash, fingerprint])
+        : null;
+    text = key ? (burst.get(key) ?? null) : null;
+    if (text === null) {
+      const candidate = verifiedText(reads, path, row);
+      if (candidate !== null && digest(candidate) === row.content_hash) {
+        text = candidate;
+        if (key) remember(key, text);
+      }
+    }
     reads.dependencies.set(path, text === null ? '' : fingerprint);
   } catch {
     // The published hit is still valid, but no current bytes may be attributed to it.
     reads.dependencies.set(path, '');
   }
-  const value = { text, excerpt: row.excerpt };
+  const value = { text, excerpt: row.excerpt, hash: row.content_hash };
   reads.cache.set(path, value);
   return value;
 }

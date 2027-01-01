@@ -675,7 +675,7 @@ function getSnippetFallbacks(notePaths: string[], maxChars: number): Map<string,
 
   assertSearchStorageReady();
   const uniquePaths = Array.from(new Set(notePaths));
-  const rows = readSnippetContents(uniquePaths);
+  const rows = readSnippetContents(uniquePaths, maxChars);
 
   return new Map(
     rows.map((row) => {
