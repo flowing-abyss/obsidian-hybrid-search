@@ -346,6 +346,29 @@ describe('refineChunksToFit', () => {
     }
   });
 
+  it('defers collecting boundaries for a fitting chunk until a provider requests a split', () => {
+    const source = 'alpha beta';
+    const index = createChunkBoundaryIndex(source);
+    const initial = [sourceChunk(source)];
+    const body = refineChunksToFit(source, initial, 64, estimateTokens, 0, index);
+    const projected = refineChunksToFit(source, body, 64, countChars, 0, index);
+
+    assert.deepEqual(projected, initial);
+    assert.deepEqual(getChunkBoundaryIndexStats(index), {
+      collections: 0,
+      boundaryCount: 0,
+      boundaryVisits: 0,
+    });
+
+    const split = splitChunkForRetry(source, projected[0]!, index);
+    assert.ok(split);
+    assert.deepEqual(
+      split.map((chunk) => chunk.text),
+      ['alpha', ' beta'],
+    );
+    assert.equal(getChunkBoundaryIndexStats(index).collections, 1);
+  });
+
   it('reuses one shared boundary index for refinement and retry splits', () => {
     const source = Array.from(
       { length: 300 },

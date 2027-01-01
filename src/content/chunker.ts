@@ -29,7 +29,7 @@ interface Boundary {
 
 interface ChunkBoundaryIndexState {
   source: string;
-  boundaries: Boundary[];
+  boundaries?: Boundary[];
   boundaryVisits: number;
 }
 
@@ -480,12 +480,14 @@ function collectBoundaries(source: string): Boundary[] {
 
 export function createChunkBoundaryIndex(source: string): ChunkBoundaryIndex {
   const index = { sourceLength: source.length } as ChunkBoundaryIndex;
-  boundaryIndexStates.set(index, {
-    source,
-    boundaries: collectBoundaries(source),
-    boundaryVisits: 0,
-  });
+  boundaryIndexStates.set(index, { source, boundaryVisits: 0 });
   return index;
+}
+
+// Share the per-code-point index across refinement and retries only if a split is needed.
+function getBoundaries(state: ChunkBoundaryIndexState): readonly Boundary[] {
+  state.boundaries ??= collectBoundaries(state.source);
+  return state.boundaries;
 }
 
 function getBoundaryIndexState(source: string, index: ChunkBoundaryIndex): ChunkBoundaryIndexState {
@@ -500,8 +502,8 @@ export function getChunkBoundaryIndexStats(index: ChunkBoundaryIndex): ChunkBoun
   const state = boundaryIndexStates.get(index);
   if (!state) throw new Error('Invalid chunk boundary index');
   return {
-    collections: 1,
-    boundaryCount: state.boundaries.length,
+    collections: state.boundaries ? 1 : 0,
+    boundaryCount: state.boundaries?.length ?? 0,
     boundaryVisits: state.boundaryVisits,
   };
 }
@@ -680,11 +682,11 @@ function refineAlignedChunk(
   limit: number,
   countProjected: ProjectedTokenCounter,
   overlap: number,
-  boundaries: readonly Boundary[],
   boundaryState: ChunkBoundaryIndexState,
 ): Chunk[] {
   if (countProjected(chunk.text, chunk.headingChain) <= limit) return [chunk];
 
+  const boundaries = getBoundaries(boundaryState);
   const refined: Chunk[] = [];
   let start = chunk.charStart;
   while (start < chunk.charEnd) {
@@ -739,7 +741,6 @@ export function refineChunksToFit(
   boundaryIndex: ChunkBoundaryIndex = createChunkBoundaryIndex(source),
 ): Chunk[] {
   const boundaryState = getBoundaryIndexState(source, boundaryIndex);
-  const boundaries = boundaryState.boundaries;
   const refined: Chunk[] = [];
   for (const inputChunk of chunks) {
     const aligned = alignExistingChunk(source, inputChunk);
@@ -748,15 +749,7 @@ export function refineChunksToFit(
       continue;
     }
     refined.push(
-      ...refineAlignedChunk(
-        source,
-        aligned.chunk,
-        limit,
-        countProjected,
-        overlap,
-        boundaries,
-        boundaryState,
-      ),
+      ...refineAlignedChunk(source, aligned.chunk, limit, countProjected, overlap, boundaryState),
     );
   }
   return refined;
@@ -780,7 +773,7 @@ export function splitChunkForRetry(
   if (!aligned.aligned) return null;
   const chunk = aligned.chunk;
   const state = getBoundaryIndexState(source, boundaryIndex);
-  const boundaries = state.boundaries;
+  const boundaries = getBoundaries(state);
   const firstIndex = lowerBoundaryIndex(boundaries, chunk.charStart + 1);
   const endIndex = lowerBoundaryIndex(boundaries, chunk.charEnd);
   if (firstIndex >= endIndex) return null;
