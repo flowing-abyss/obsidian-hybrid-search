@@ -110,3 +110,16 @@ it('preserves insertion order on ties, filter combinations, literal slashes and 
   assert.deepEqual(await search('', { frontmatter: 'invalid' }), []);
   assert.equal((await search('', { frontmatter: '-invalid' })).length, 5);
 });
+
+it('accepts long lists of included and excluded folders without overflowing SQLite expressions', async () => {
+  add('last/note.md', 'Note');
+  add('folder0/skip.md', 'Skip');
+  const folders = Array.from({ length: 1000 }, (_, i) => 'folder' + i);
+  for (const scope of [[...folders.slice(1), 'last'], folders.map((f) => '-' + f)]) {
+    const hits = await search('', { scope, limit: 1 });
+    assert.deepEqual(
+      hits.map((r) => r.path),
+      ['last/note.md'],
+    );
+  }
+});

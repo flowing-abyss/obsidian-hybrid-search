@@ -120,6 +120,14 @@ function scopeClause(
   return `(n.path = ? OR (n.path >= ? AND n.path < ?))`;
 }
 
+// A flat chain of repeated filters reaches SQLite's expression depth limit
+// (typically 1000). Balance long chains without changing bind parameter order.
+function joinClauses(parts: string[], operator: ' AND ' | ' OR '): string {
+  if (parts.length <= 128) return parts.join(operator);
+  const mid = Math.floor(parts.length / 2);
+  return `(${joinClauses(parts.slice(0, mid), operator)})${operator}(${joinClauses(parts.slice(mid), operator)})`;
+}
+
 export function buildFilterPredicate(
   options: FilterOptions,
   mode: 'ranked' | 'filter-only' = 'ranked',
@@ -163,7 +171,12 @@ export function buildFilterPredicate(
 
   const scope = partition(hasFilterValue(options.scope) ? asArray(options.scope) : []);
   if (scope.includes.length > 0) {
-    clauses.push(`(${scope.includes.map((s) => scopeClause(s, params, mode)).join(' OR ')})`);
+    clauses.push(
+      `(${joinClauses(
+        scope.includes.map((s) => scopeClause(s, params, mode)),
+        ' OR ',
+      )})`,
+    );
   }
   for (const s of scope.excludes) clauses.push(`NOT ${scopeClause(s, params, mode)}`);
 
@@ -172,5 +185,5 @@ export function buildFilterPredicate(
   // arms' catch blocks would swallow into an empty result.
   if (clauses.length === 0) return empty;
 
-  return { sql: `(${clauses.join(' AND ')})`, params, isEmpty: false };
+  return { sql: `(${joinClauses(clauses, ' AND ')})`, params, isEmpty: false };
 }

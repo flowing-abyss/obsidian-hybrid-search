@@ -989,6 +989,9 @@ class LRUCache<V> {
   }
 }
 
+// Limit what each of the 100 cache entries may retain from a catalog listing.
+// This budget never limits the rows returned to the caller.
+const MAX_CACHED_CATALOG_ROWS = 1000;
 const searchCache = new LRUCache<{ results: SearchResult[]; sources: Map<string, string> }>(100);
 function cachedResults(key: string) {
   const item = searchCache.get(key);
@@ -1157,7 +1160,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
       result.rank = i + 1;
       return result;
     });
-    cacheResults(key, results);
+    if (results.length <= MAX_CACHED_CATALOG_ROWS) cacheResults(key, results);
     return results;
   }
 
