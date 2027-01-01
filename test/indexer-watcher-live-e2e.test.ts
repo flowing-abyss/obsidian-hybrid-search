@@ -20,6 +20,7 @@ const vaultDir = mkdtempSync(path.join(tmpdir(), 'ohs-live-e2e-'));
 process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 process.env.OBSIDIAN_INCLUDE_PATTERNS = 'keep/**,issue55/n*es/*.md';
 const osWatch = vi.spyOn(fs, 'watch');
+let startupWatches: typeof osWatch.mock.calls;
 syncBuiltinESMExports();
 
 const { closeDb, openDb, initVecTable, getDb } = await import('./helpers/owned-storage.js');
@@ -92,6 +93,8 @@ beforeAll(async () => {
   );
   watcher = startWatcher(512, true);
   await watcher.ready;
+  // Vitest clears spy history between beforeAll and the first test.
+  startupWatches = osWatch.mock.calls.slice();
 }, 30_000);
 
 afterAll(async () => {
@@ -106,11 +109,11 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
   it('watches a large tree without a native handle for every directory on macOS and Windows', async () => {
     if (process.platform === 'darwin' || process.platform === 'win32') {
       assert.ok(
-        osWatch.mock.calls.length <= 4,
-        `expected bounded OS watchers, got ${osWatch.mock.calls.length}`,
+        startupWatches.length <= 4,
+        `expected bounded OS watchers, got ${startupWatches.length}`,
       );
       assert.ok(
-        osWatch.mock.calls.some((call) => {
+        startupWatches.some((call) => {
           const options: unknown = call[1];
           return (
             typeof options === 'object' &&
