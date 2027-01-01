@@ -1,0 +1,70 @@
+import { chunkNote } from './chunker.js';
+import { mapContentRange, type ContentProjection, type SourcePart } from './content-ignore.js';
+import { extractMarkdownNote, extractNoteTags } from './note-extractor.js';
+
+/** Offsets address the searchable projection. Only the extractor assigns source coordinates. */
+export interface DocumentSegment {
+  start: number;
+  end: number;
+  headings?: string[];
+  page?: number;
+  region?: readonly [number, number, number, number];
+}
+
+export interface ExtractedDocument {
+  title: string;
+  text: string;
+  segments: DocumentSegment[];
+  tags?: string[];
+  aliases?: string[];
+  frontmatter?: Record<string, unknown>;
+  frontmatterRaw?: string;
+  bodyStart?: number;
+  projection?: ContentProjection;
+}
+
+export interface DocumentSource {
+  path: string;
+  version: string;
+  mtime: number;
+  extract(signal: AbortSignal): ExtractedDocument | Promise<ExtractedDocument>;
+}
+
+export async function markdownDocument(
+  raw: string,
+  fallbackTitle: string,
+  budget: number,
+  project?: (body: string) => Promise<ContentProjection>,
+): Promise<ExtractedDocument> {
+  const parsed = extractMarkdownNote(raw, fallbackTitle);
+  const { content, frontmatter, frontmatterRaw, title, aliases } = parsed;
+  const projection = project ? await project(content) : { text: content, segments: null };
+  const { text } = projection;
+  return {
+    title,
+    text,
+    aliases,
+    frontmatter,
+    frontmatterRaw,
+    bodyStart: raw.length - content.length,
+    projection,
+    tags: projection.segments ? extractNoteTags(text, frontmatter) : parsed.tags,
+    segments: chunkNote(text, budget).map((c) => ({
+      start: c.charStart,
+      end: c.charEnd,
+      headings: c.headingChain,
+    })),
+  };
+}
+
+export function projectionParts(projection?: ContentProjection): SourcePart[] | undefined {
+  return projection?.segments?.map((s) => s.separator ?? [s.sourceStart, s.sourceEnd]);
+}
+
+/** A retry can split a segment but never crosses a page boundary. */
+export function sourceLocation(doc: ExtractedDocument, start: number, end: number) {
+  if (doc.projection) return mapContentRange(doc.projection, start, end);
+  const segment = doc.segments.find((s) => s.start <= start && s.end >= end);
+  if (!segment) throw new Error('Fragment is outside the extracted document');
+  return { page: segment.page, region: segment.region };
+}

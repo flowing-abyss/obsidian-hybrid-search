@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeEach, it, vi } from 'vitest';
+import { parseContentIgnorePatterns, projectContent } from '../src/content/content-ignore.js';
+
+const vault = mkdtempSync(path.join(tmpdir(), 'ohs-documents-'));
+vi.stubEnv('OBSIDIAN_VAULT_PATH', vault);
+vi.stubEnv('OBSIDIAN_RESPECT_GITIGNORE', 'false');
+vi.stubEnv('OPENAI_BASE_URL', 'http://127.0.0.1:1/v1');
+vi.stubEnv('OPENAI_EMBEDDING_MODEL', 'page-fixture');
+const model = await import('../src/inference/embedder.js');
+vi.spyOn(model, 'getContextLength').mockResolvedValue(512);
+vi.spyOn(model, 'getDocumentTokenPolicy').mockResolvedValue({
+  limit: 512,
+  count: (text) => text.length,
+});
+const embed = vi
+  .spyOn(model, 'embedDetailed')
+  .mockImplementation((texts) =>
+    Promise.resolve(
+      texts.map(() => ({ ok: true as const, embedding: new Float32Array([1, 0, 0, 0]) })),
+    ),
+  );
+const storage = await import('./helpers/owned-storage.js');
+const { indexFile } = await import('../src/indexing/indexer.js');
+const { readNotes, search } = await import('../src/search/searcher.js');
+
+beforeEach(() => {
+  storage.wipeDatabaseFiles();
+  storage.openDb();
+  storage.initVecTable(4);
+  embed.mockClear();
+});
+afterAll(() => {
+  storage.closeDb();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  rmSync(vault, { recursive: true, force: true });
+});
+
+it('indexes a CRLF Markdown projection and reads the current unprojected body', async () => {
+  const name = 'café.md'.normalize('NFD');
+  const body =
+    '# Детали\r\nСведения о кольцах %%скрыто%% планеты видны здесь. Достаточно длинная фраза.';
+  const file = path.join(vault, name);
+  writeFileSync(file, '---\r\ntitle: Орбита\r\naliases: [Сатурн]\r\n---\r\n' + body);
+  const patterns = parseContentIgnorePatterns('/%%.*?%%/g');
+  await storage.withTestIndexRun(async (owner) => {
+    const run = {
+      ...owner,
+      contentFilter: {
+        signature: 'filtered',
+        project: (text: string) => Promise.resolve(projectContent(text, patterns)),
+        close: () => Promise.resolve(),
+      },
+    };
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+  });
+  assert.equal(embed.mock.calls.length, 1);
+  assert.deepEqual(embed.mock.calls[0]?.slice(0, 2), [
+    ['Орбита\n' + body.replace('%%скрыто%%', ' ')],
+    'document',
+  ]);
+  const [result] = await search('планеты', { mode: 'fulltext', anchors: true });
+  assert.ok(result);
+  assert.equal(result.path, name);
+  assert.deepEqual(result.aliases, ['Сатурн']);
+  assert.equal(result.previewAnchors?.[0]?.charEnd, body.length);
+  assert.match(result.snippet, /планеты/);
+  assert.ok(!JSON.stringify(result).includes('скрыто'));
+  assert.deepEqual(await search('скрыто', { mode: 'fulltext' }), []);
+  const [read] = readNotes([name]);
+  assert.ok(read?.found);
+  assert.equal(read.content, body);
+});
+
+it('uses the extractor’s segmentation and keeps page addresses through model retries', async () => {
+  const { prepareDocument } = await import('../src/indexing/document.js');
+  const pages = [
+    'both pages repeat.',
+    'both pages repeat. An unmistakable uniqueword on the last page.',
+  ];
+  const text = pages.join('\n');
+  const start = pages[0]!.length + 1;
+  embed.mockImplementationOnce((texts) =>
+    Promise.resolve(
+      texts.map((_, i) =>
+        i === 1
+          ? { ok: false as const, kind: 'input_too_long' as const, message: 'limit' }
+          : { ok: true as const, embedding: new Float32Array([1, 0, 0, 0]) },
+      ),
+    ),
+  );
+  await storage.withTestIndexRun(async (run) => {
+    const note = await prepareDocument(
+      run,
+      {
+        path: 'book',
+        version: 'edition-1',
+        mtime: 1,
+        extract: () => ({
+          title: 'Book',
+          text,
+          segments: [
+            { start: 0, end: start - 1, page: 1 },
+            { start, end: text.length, page: 2 },
+          ],
+        }),
+      },
+      512,
+    );
+    assert.ok(note.chunks.length > 2);
+    assert.equal(note.chunks[0]?.page, 1);
+    for (const chunk of note.chunks.slice(1)) {
+      assert.equal(chunk.page, 2);
+      assert.equal(chunk.charStart, undefined);
+      assert.ok(chunk.embedding);
+    }
+    assert.equal(
+      note.chunks
+        .slice(1)
+        .map((c) => c.text)
+        .join(''),
+      pages[1],
+    );
+  });
+});

@@ -852,6 +852,9 @@ export interface PreparedIndexNote {
   mtime: number;
   hash: string;
   embeddingContext?: string | null;
+  bodyStart?: number;
+  parts?: readonly SourcePart[];
+  frontmatterRaw?: string;
   chunks: {
     text: string;
     headingPath?: string | null;
@@ -859,6 +862,10 @@ export interface PreparedIndexNote {
     charStart?: number | null;
     charEnd?: number | null;
     sourceSpans?: readonly SourcePart[] | null;
+    start?: number;
+    end?: number;
+    page?: number;
+    region?: readonly [number, number, number, number];
   }[];
 }
 

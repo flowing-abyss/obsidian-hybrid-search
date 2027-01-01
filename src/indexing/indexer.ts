@@ -3,27 +3,16 @@ import { createHash } from 'node:crypto';
 import { readdirSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import {
-  chunkNote,
-  createChunkBoundaryIndex,
-  estimateTokens,
-  refineChunksToFit,
-  type Chunk,
-} from '../content/chunker.js';
-import { CONTENT_POLICY_IDENTITY, mapContentRange } from '../content/content-ignore.js';
+import { CONTENT_POLICY_IDENTITY } from '../content/content-ignore.js';
+import { markdownDocument } from '../content/document.js';
 import {
   extractMarkdownReferences,
   resolveMarkdownNoteLinks,
 } from '../content/markdown-references.js';
-import { extractMarkdownNote, extractNoteTags, parseWikilinks } from '../content/note-extractor.js';
+import { parseWikilinks } from '../content/note-extractor.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
-import {
-  activeModelName,
-  embedDetailed,
-  getDocumentTokenPolicy,
-  prepareEmbeddingInput,
-} from '../inference/embedder.js';
+import { activeModelName } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
 import type { ChunkPolicy } from '../storage/db.js';
 import {
@@ -32,7 +21,6 @@ import {
   commitIndexedNote,
   deleteNote,
   getNoteMeta,
-  getStoredEmbeddingDim,
   hasIndexFailure,
   IndexStorageError,
   readIndexOwner,
@@ -47,7 +35,6 @@ import {
 import { IndexLeaseLostError } from '../storage/index-ownership.js';
 import {
   getExistingNotePathSet,
-  getReusableEmbeddings,
   readWikiCatalogRows,
   storePopulateMissingLinks,
   storePopulateMissingMarkdownReferences,
@@ -61,17 +48,13 @@ import {
   createIgnorePolicyForFiles,
   type IgnorePolicy,
 } from '../vault/ignore.js';
-import {
-  createDocumentTextProjector,
-  embedChunksWithRecovery,
-  type EmbeddedChunk,
-} from './chunk-embedding.js';
 import { prepareChunkPolicy } from './chunk-policy.js';
 import {
   ContentFilterBatchCancelledError,
   ContentFilterError,
   type ContentFilter,
 } from './content-filter.js';
+import { assertIndexRun, prepareDocument } from './document.js';
 import { reportIndexProgress, type IndexRunContext as OwnerRunContext } from './index-owner.js';
 import { retryIndexWrite } from './index-write.js';
 
@@ -90,13 +73,6 @@ export interface IndexResult {
   indexed: number;
   skipped: number;
   errors: Array<{ path: string; error: string }>;
-}
-
-function assertIndexRun(run: IndexRunContext): void {
-  run.signal.throwIfAborted();
-  const owner = readIndexOwner();
-  if (owner.token !== run.lease.token || owner.expiresAt <= Date.now())
-    throw new IndexLeaseLostError();
 }
 
 function recoverDatabaseForIndexing(run: IndexRunContext): void {
@@ -339,6 +315,7 @@ async function prepareIndexFileWithSource(
   if (policy.isIgnored(relPath)) return { kind: 'ignored' };
   let stat: Stats;
   let raw: string;
+  let hash: string;
   try {
     stat = statSync(fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
@@ -346,7 +323,7 @@ async function prepareIndexFileWithSource(
       return { kind: 'unchanged', path: relPath, mtime: stat.mtimeMs, updateMtime: false };
     }
     ({ stat, raw } = await readStableSource(fullPath, stat));
-    const hash = createHash('md5').update(raw).digest('hex');
+    hash = createHash('sha256').update(raw).digest('hex');
     if (existing && existing.hash === hash) {
       return { kind: 'unchanged', path: relPath, mtime: stat.mtimeMs, updateMtime: true };
     }
@@ -359,7 +336,7 @@ async function prepareIndexFileWithSource(
   // A later edit must not be suppressed by a failure from this source snapshot.
   const fingerprint = sourceFingerprint(run, stat);
   try {
-    return await prepareIndexSource(run, fullPath, contextLength, stat, raw);
+    return await prepareIndexSource(run, fullPath, contextLength, stat, raw, hash);
   } catch (error) {
     throw new SourcePreparationError(fingerprint, error);
   }
@@ -371,152 +348,36 @@ async function prepareIndexSource(
   contextLength: number,
   stat: Stats,
   raw: string,
+  hash: string,
 ): Promise<Extract<PreparedFile, { kind: 'prepared' }>> {
   const relPath = toVaultRelativePath(fullPath);
   const modelName = activeModelName();
   const contentPolicySignature = contentPolicyForRun(run);
-  const hash = createHash('md5').update(raw).digest('hex');
-  const extracted = extractMarkdownNote(raw, path.basename(fullPath, '.md'));
-  const { frontmatter, frontmatterRaw, title, aliases } = extracted;
-  const projection = run.contentFilter
-    ? await run.contentFilter.project(extracted.content, { signal: run.signal })
-    : null;
-  const content = projection?.text ?? extracted.content;
-  const tags = projection?.segments ? extractNoteTags(content, frontmatter) : extracted.tags;
-  const semanticChunks = chunkNote(content, contextLength).filter(
-    (chunk) => chunk.text.trim().length > 0,
+  const filter = run.contentFilter;
+  const note = await prepareDocument(
+    run,
+    {
+      path: relPath,
+      version: hash,
+      mtime: stat.mtimeMs,
+      extract: (signal) =>
+        markdownDocument(
+          raw,
+          path.basename(fullPath, '.md'),
+          contextLength,
+          filter ? (body) => filter.project(body, { signal }) : undefined,
+        ),
+    },
+    contextLength,
   );
-  let embeddedChunks: EmbeddedChunk[] = [];
-  let embeddingContext: string | null = null;
-  if (semanticChunks.length > 0) {
-    assertIndexRun(run);
-    const boundaryIndex = createChunkBoundaryIndex(content);
-    // Semantic splitting may retain a long fallback when all sections/windows
-    // are too short. Enforce the body budget independently of the model limit.
-    const bodyChunks = refineChunksToFit(
-      content,
-      semanticChunks,
-      contextLength,
-      estimateTokens,
-      config.chunkOverlap,
-      boundaryIndex,
-    );
-    if (bodyChunks.some((chunk) => estimateTokens(chunk.text) > contextLength)) {
-      throw new Error(
-        `Chunk size ${contextLength} is too small for this note. Increase OBSIDIAN_CHUNK_TOKENS and run ohs reindex --force.`,
-      );
-    }
-    const tokenPolicy = await getDocumentTokenPolicy(run.chunkPolicy?.contextLength);
-    const project = createDocumentTextProjector(title, tokenPolicy);
-    const chunks = refineChunksToFit(
-      content,
-      bodyChunks,
-      tokenPolicy.limit,
-      (body, headingChain) => tokenPolicy.count(project(body, headingChain)),
-      config.chunkOverlap,
-      boundaryIndex,
-    );
-    const inputHashes = new WeakMap<Chunk, string>();
-    const rememberInput = (chunk: Chunk, input: string): void => {
-      inputHashes.set(
-        chunk,
-        createHash('sha256')
-          .update(JSON.stringify(prepareEmbeddingInput(input, 'document')))
-          .digest('hex'),
-      );
-    };
-    const inputContext = (prepared: readonly Chunk[]): string => {
-      const digest = createHash('sha256').update(
-        JSON.stringify([
-          'document-input-sha256-v2',
-          modelName,
-          config.apiBaseUrl,
-          tokenPolicy.limit,
-        ]),
-      );
-      for (const chunk of prepared) {
-        const fingerprint = inputHashes.get(chunk);
-        if (fingerprint === undefined) throw new Error('Prepared embedding input is missing');
-        digest.update(fingerprint);
-      }
-      return digest.digest('hex');
-    };
-    const dimension = run.reuseEmbeddings ? getStoredEmbeddingDim() : null;
-    const preparedInputs =
-      run.reuseEmbeddings && dimension !== null
-        ? chunks.map((chunk) => {
-            const input = project(chunk.text, chunk.headingChain);
-            rememberInput(chunk, input);
-            return input;
-          })
-        : undefined;
-    const candidateContext = preparedInputs ? inputContext(chunks) : null;
-    const reusable =
-      candidateContext !== null && dimension !== null
-        ? getReusableEmbeddings({
-            path: relPath,
-            hash,
-            title,
-            content,
-            modelName,
-            dimension,
-            embeddingContext: candidateContext,
-            chunks: chunks.map((chunk) => ({
-              text: chunk.text,
-              headingPath: chunk.headingChain.length ? chunk.headingChain.join(' > ') : null,
-            })),
-          })
-        : null;
-    embeddedChunks = reusable
-      ? chunks.map((chunk, index) => ({ chunk, embedding: reusable[index]! }))
-      : await embedChunksWithRecovery({
-          source: content,
-          chunks,
-          preparedInputs,
-          boundaryIndex,
-          project,
-          onPreparedInput: rememberInput,
-          embed: (texts) => {
-            assertIndexRun(run);
-            return embedDetailed(texts, 'document', { signal: run.signal });
-          },
-        });
-    // Recovery keeps each accepted leaf object, but may replace and reorder the
-    // initial chunks. Only an identical accepted sequence can use its earlier proof.
-    embeddingContext =
-      candidateContext !== null &&
-      embeddedChunks.length === chunks.length &&
-      embeddedChunks.every(({ chunk }, index) => chunk === chunks[index])
-        ? candidateContext
-        : inputContext(embeddedChunks.map(({ chunk }) => chunk));
-  }
-  assertIndexRun(run);
   return {
     kind: 'prepared',
-    frontmatterRaw,
+    frontmatterRaw: note.frontmatterRaw ?? '',
     modelName,
     contentPolicySignature,
     chunkPolicy: run.chunkPolicy,
     fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
-    note: {
-      path: relPath,
-      title,
-      tags,
-      aliases,
-      content,
-      frontmatter,
-      mtime: stat.mtimeMs,
-      hash,
-      embeddingContext,
-      chunks: embeddedChunks.map(({ chunk, embedding }) => ({
-        text: chunk.text,
-        headingPath: chunk.headingChain.length > 0 ? chunk.headingChain.join(' > ') : null,
-        embedding,
-        ...(projection?.segments
-          ? mapContentRange(projection, chunk.charStart, chunk.charEnd)
-          : { charStart: chunk.charStart, charEnd: chunk.charEnd }),
-      })),
-    },
+    note,
   };
 }
 
