@@ -216,12 +216,7 @@ it('resolves boundary ties before discarding a book and separates adjacent Float
   await check(source, docs, 5);
 });
 
-it('avoids a second scalar pass over a whole book when its minimum is strictly inside the KNN window', () => {
-  const book = add(
-    'book',
-    Array.from({ length: 4100 }, (_, i) => vector((4100 - i) / 16384)),
-  );
-  const tails = Array.from({ length: 15 }, (_, i) => add('tail' + i, [vector(1 + i / 32)]));
+function countDistances(run: () => void) {
   // Count scalar calls without parsing SQL or replacing the native distance.
   const native = new Database(':memory:');
   try {
@@ -240,14 +235,70 @@ it('avoids a second scalar pass over a whole book when its minimum is strictly i
     assert.equal(control, 1);
     assert.equal(calls, 1);
     calls = 0;
+    run();
+    return calls;
+  } finally {
+    native.close();
+  }
+}
+
+it('avoids a second scalar pass over a whole book when its minimum is strictly inside the KNN window', () => {
+  const book = add(
+    'book',
+    Array.from({ length: 4100 }, (_, i) => vector((4100 - i) / 16384)),
+  );
+  const tails = Array.from({ length: 15 }, (_, i) => add('tail' + i, [vector(1 + i / 32)]));
+  const calls = countDistances(() => {
     const rows = createVectorReader(vector(0), 'fixture', 10)();
     assert.deepEqual(
       rows.map((row) => row.path),
       [book, ...tails.slice(0, 9)].map((note) => note.path),
     );
     assert.equal(rows[0]!.chunk_index, 4099);
-    assert.ok(calls < book.chunks.length, `scalar L2 evaluated ${calls} chunks`);
+  });
+  assert.ok(calls < book.chunks.length, `scalar L2 evaluated ${calls} chunks`);
+});
+
+it('finishes a small filtered remainder without scanning every vector block twice', () => {
+  add(
+    'book',
+    Array.from({ length: 256 }, (_, i) => vector(i / 512)),
+  );
+  for (let i = 0; i < 5; i++) add('tail' + i, [vector(1 + i / 16)]);
+  add(
+    'out',
+    Array.from({ length: 256 }, () => vector(0)),
+    'other',
+  );
+  const proto = Object.getPrototypeOf(db.getDb().prepare('SELECT 1')) as {
+    all: (...args: unknown[]) => unknown;
+  };
+  const all = proto.all;
+  let scans = 0;
+  const calls = vi.spyOn(proto, 'all').mockImplementation(function (
+    this: { source: string },
+    ...args: unknown[]
+  ) {
+    if (/embedding\s+MATCH\b/i.test(this.source)) scans++;
+    return all.apply(this, args);
+  });
+  try {
+    const distances = countDistances(() => {
+      const rows = createVectorReader(
+        vector(0),
+        'fixture',
+        3,
+        buildFilterPredicate({ tag: 'keep', frontmatter: 'status:open' }),
+      )();
+      assert.deepEqual(
+        rows.map((row) => row.path),
+        ['book.md', 'tail0.md', 'tail1.md'],
+      );
+    });
+    assert.equal(scans, 1);
+    // At most a minimum and one final score per remaining note.
+    assert.ok(distances <= 10, `scalar L2 evaluated ${distances} chunks`);
   } finally {
-    native.close();
+    calls.mockRestore();
   }
 });

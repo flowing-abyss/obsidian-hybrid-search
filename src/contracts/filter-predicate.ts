@@ -85,7 +85,10 @@ function frontmatterClause(value: string, params: Array<string | number>): strin
   const colon = value.indexOf(':');
   if (colon === -1) return null;
   params.push(value.slice(0, colon).toLowerCase(), value.slice(colon + 1).toLowerCase());
-  return `EXISTS (SELECT 1 FROM note_frontmatter_fields f WHERE f.note_id = n.id AND f.field = ? AND f.value_norm = ?)`;
+  // In this correlated lookup SQLite otherwise scans every matching value
+  // for each note. Unary + keeps value_norm out of index selection so that
+  // (note_id, field) drives the lookup. Both operands are always text.
+  return `EXISTS (SELECT 1 FROM note_frontmatter_fields f WHERE f.note_id = n.id AND f.field = ? AND +f.value_norm = ?)`;
 }
 
 /**

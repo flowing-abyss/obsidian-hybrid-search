@@ -266,6 +266,22 @@ export function createVectorReader(
     return pools;
   }
 
+  // Even a filtered MATCH reads every vector block. At 384 dimensions a
+  // scalar lookup cost about 24x a sequential distance. Stop counting as
+  // soon as another block scan looks cheaper. This only selects the plan.
+  function retryWorthwhile(excluded: number[]) {
+    if (!conditions.length) return true;
+    const { where, params } = eligible(excluded);
+    return (
+      prepareRead(
+        db,
+        `
+      SELECT 1 FROM notes n2 CROSS JOIN chunks c ON c.note_id=n2.id
+      ${where} LIMIT 1 OFFSET (SELECT count(*) / 32 FROM chunks)`,
+      ).get(...params) !== undefined
+    );
+  }
+
   // Resolve ties and saturated windows exactly. Retain one ranked chunk
   // per note instead of materializing and sorting all eligible distances.
   function exact(query: Float32Array, excluded: number[]) {
@@ -273,15 +289,16 @@ export function createVectorReader(
     return prepareRead<VectorHit>(
       db,
       `
+      WITH remaining AS MATERIALIZED (SELECT n2.id FROM notes n2 ${where})
       SELECT c.id AS chunk_id, vec_distance_l2(vc.embedding, ?) AS distance,
              c.note_id, c.chunk_index
-      FROM notes n2 CROSS JOIN chunks c ON c.id = (
+      FROM remaining n2 CROSS JOIN chunks c ON c.id = (
         SELECT c2.id FROM chunks c2 CROSS JOIN vec_chunks v ON v.chunk_id=c2.id
         WHERE c2.note_id=n2.id
         ORDER BY vec_distance_l2(v.embedding, ?), c2.chunk_index LIMIT 1
       ) CROSS JOIN vec_chunks vc ON vc.chunk_id=c.id
-      ${where} ORDER BY distance, c.chunk_index, n2.id LIMIT ?`,
-    ).all(query, query, ...params, limit - excluded.length);
+      ORDER BY distance, c.chunk_index, n2.id LIMIT ?`,
+    ).all(...params, query, query, limit - excluded.length);
   }
 
   return db.transaction(() => {
@@ -310,7 +327,7 @@ export function createVectorReader(
       if (eligibleCount === best.length) return best;
       // A concentrated book can fill even the largest vec0 window. Retry
       // once without certified documents, preserving all other predicates.
-      if (ids.length && eligibleCount > limit && limit < VEC_MAX_K) {
+      if (ids.length && eligibleCount > limit && limit < VEC_MAX_K && retryWorthwhile(ids)) {
         const retry = windows([query], k, ids)[0]!;
         const more = certified(retry, k, limit - best.length);
         best.push(...more);
