@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import * as sqliteVec from 'sqlite-vec';
 import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
 import { CONTENT_POLICY_IDENTITY, type SourcePart } from '../content/content-ignore.js';
@@ -644,6 +644,12 @@ const legacyRebuilds = new WeakSet<DB>();
 
 export function openDb({ rebuild = false }: { rebuild?: boolean } = {}): DB {
   closeDb();
+  // Explicit vaults and recovery can open without canonical locator discovery.
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const file = lstatSync(config.dbPath + suffix, { throwIfNoEntry: false });
+    if (file?.isSymbolicLink())
+      throw new Error('The vault database and its journal cannot be a symbolic link');
+  }
   const db = withSqliteNativeBinding(
     (options) => new Database(config.dbPath, { timeout: 250, ...options }),
   );

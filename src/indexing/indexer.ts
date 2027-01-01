@@ -50,6 +50,7 @@ import {
   createIgnorePolicyForFiles,
   type IgnorePolicy,
 } from '../vault/ignore.js';
+import { statNoteSource } from '../vault/note-source.js';
 import { prepareChunkPolicy } from './chunk-policy.js';
 import {
   ContentFilterBatchCancelledError,
@@ -278,7 +279,7 @@ class SourcePreparationError extends Error {
 async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const raw = await readFile(fullPath, 'utf-8');
-    const current = statSync(fullPath);
+    const current = statNoteSource(config.vaultPath, fullPath);
     if (
       current.mtimeMs === stat.mtimeMs &&
       current.ctimeMs === stat.ctimeMs &&
@@ -316,7 +317,7 @@ async function prepareIndexFileWithSource(
   let raw: string;
   let hash: string;
   try {
-    stat = statSync(fullPath);
+    stat = statNoteSource(config.vaultPath, fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
     if (existing && existing.mtime === stat.mtimeMs && existing.source_ctime === stat.ctimeMs) {
       return {
@@ -491,7 +492,7 @@ export async function indexFile(
         const removed = await retryIndexWrite(run, () =>
           withIndexMutation(run.lease, () => {
             try {
-              statSync(fullPath);
+              statNoteSource(config.vaultPath, fullPath);
               return false;
             } catch (error) {
               if (
@@ -522,7 +523,7 @@ export async function indexFile(
           // allowed another process or editor to replace/delete the source.
           let current: Stats;
           try {
-            current = statSync(fullPath);
+            current = statNoteSource(config.vaultPath, fullPath);
           } catch (error) {
             if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
               deleteNote(run.lease, prepared.note.path);

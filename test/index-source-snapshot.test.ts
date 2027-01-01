@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -233,4 +233,26 @@ it('replaces an equal-length source even when the editor restores mtime', async 
     assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest(edited));
     assert.equal(await indexFile(run, file, 512), 'skipped');
   });
+});
+
+it('rejects a linked file or ancestor before extraction', async () => {
+  const outside = mkdtempSync(path.join(tmpdir(), 'ohs-other-'));
+  try {
+    const target = path.join(outside, 'foreign.md');
+    writeFileSync(target, 'foreign document');
+    symlinkSync(target, path.join(vault, 'linked.md'));
+    symlinkSync(outside, path.join(vault, 'folder'), 'dir');
+    const { prepareIndexFile } = await import('../src/indexing/indexer.js');
+    await storage.withTestIndexRun(async (run) => {
+      for (const rel of ['linked.md', 'folder/foreign.md']) {
+        await assert.rejects(
+          prepareIndexFile(run, path.join(vault, rel), 512, { isIgnored: () => false }),
+          /symbolic link/i,
+        );
+      }
+      assert.equal(vi.mocked(readFile).mock.calls.length, 0);
+    });
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
 });

@@ -191,6 +191,8 @@ describe('selected vault routing', () => {
     symlinkSync(path.join(a, dbName), path.join(b, dbName), 'file');
     assert.throws(() => discoverConfig(), /symbolic link/i);
     assert.equal(process.env.OBSIDIAN_VAULT_PATH, undefined);
+    vi.stubEnv('OBSIDIAN_VAULT_PATH', b);
+    assert.throws(() => openDb({ rebuild: true }), /symbolic link/i);
   });
 
   it('selects a fresh ancestor .obsidian vault without creating a DB', () => {

@@ -111,3 +111,20 @@ export function createNoteSourceReader(vaultPath: string): NoteSourceReader {
     },
   };
 }
+
+/** Treat the selected root as authoritative, including a symlink spelling of
+ * the vault itself. No descendant may redirect indexing outside that root. */
+export function statNoteSource(root: string, fullPath: string): fs.Stats {
+  const relative = path.relative(root, fullPath);
+  const components = relative.split(path.sep);
+  if (!relative || path.isAbsolute(relative) || components[0] === '..')
+    throw new Error('Invalid source path outside the vault');
+  let current = path.resolve(root);
+  for (const [index, component] of components.entries()) {
+    current = path.join(current, component);
+    const stat = fs.lstatSync(current);
+    if (stat.isSymbolicLink()) throw new Error('Cannot index a symbolic link in the vault');
+    if (index === components.length - 1) return stat;
+  }
+  throw new Error('Invalid source path');
+}

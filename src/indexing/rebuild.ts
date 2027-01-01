@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { activeModelName, getEmbeddingDim, primeEmbeddingDim } from '../inference/embedder.js';
@@ -16,6 +15,7 @@ import {
 } from '../storage/index-rebuild.js';
 import { bumpIndexVersion } from '../storage/index-state.js';
 import { createIgnorePolicy } from '../vault/ignore.js';
+import { statNoteSource } from '../vault/note-source.js';
 import { reportIndexProgress } from './index-owner.js';
 import { retryIndexWrite } from './index-write.js';
 import {
@@ -85,7 +85,7 @@ export async function rebuildIndex(
             const existing = prior.get(relative);
             let current;
             try {
-              current = statSync(file);
+              current = statNoteSource(config.vaultPath, file);
             } catch {
               return;
             }
@@ -146,7 +146,7 @@ export async function rebuildIndex(
               );
               const row = byPath.get(relative);
               try {
-                const stat = statSync(file);
+                const stat = statNoteSource(config.vaultPath, file);
                 return (
                   row &&
                   row.mtime === stat.mtimeMs &&
