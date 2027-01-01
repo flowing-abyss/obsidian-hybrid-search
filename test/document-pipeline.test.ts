@@ -373,3 +373,52 @@ it('anchors the highlighted occurrence even when the start of the window repeats
     assert.equal(hit?.previewAnchors?.[0]?.charEnd, text.length);
   }
 });
+
+it('renders successive long-document hits without reinserting the body or re-reading unchanged files', async () => {
+  const fs = (await import('node:fs')).default;
+  const { getDb } = storage;
+  const text =
+    'alpha words. '.repeat(22500) +
+    '\r\nlastmarker and finalmarker in one paragraph ' +
+    'after '.repeat(80);
+  storage.upsertSearchNote({
+    path: 'long.md',
+    title: 'Long',
+    tags: [],
+    mtime: 1,
+    hash: 'seed',
+    content: text,
+    chunks: [
+      { embedding: null, text, start: 0, end: text.length, charStart: 0, charEnd: text.length },
+    ],
+  });
+  const proto = Object.getPrototypeOf(getDb().prepare('SELECT 1')) as {
+    run: (...args: unknown[]) => unknown;
+  };
+  const original = proto.run;
+  const bytes: number[] = [];
+  const writes = vi.spyOn(proto, 'run').mockImplementation(function (
+    this: { source: string },
+    ...args: unknown[]
+  ) {
+    if (/INSERT INTO fragment\s*\(/i.test(this.source)) bytes.push(String(args.at(-1)).length);
+    return original.apply(this, args);
+  });
+  const reads = vi.spyOn(fs, 'readFileSync');
+  try {
+    const opts = { mode: 'fulltext' as const, anchors: true, snippetLength: 300 };
+    for (const word of ['lastmarker', 'finalmarker']) {
+      const [hit] = await search(word, opts);
+      assert.ok(hit?.previewAnchors?.[0]?.matchText.includes(word));
+      assert.ok(hit?.snippet.includes(word));
+    }
+    assert.equal(bytes.length, 0);
+    assert.equal(reads.mock.calls.filter(([file]) => String(file).endsWith('long.md')).length, 1);
+    const [fallback] = await search('lastmarker finalmarker', opts);
+    assert.ok(fallback?.snippet.includes('finalmarker'));
+    assert.equal(bytes[0], text.length);
+  } finally {
+    writes.mockRestore();
+    reads.mockRestore();
+  }
+});

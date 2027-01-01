@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { withSqliteNativeBinding } from '../runtime/sqlite-binding.js';
+import { asciiSnippet } from './prefix-snippet.js';
 
 // SQLite may prefer a later window containing more distinct terms.
 // Locate its marked hits, discounting the delimiters on earlier pages.
@@ -109,6 +110,11 @@ export function closeRenderer() {
   renderer = undefined;
 }
 export function renderMatch(...args: Parameters<ReturnType<typeof createRenderer>['match']>) {
+  const [, , text, query, start, end, tokens, paged] = args;
+  if (!paged) {
+    const match = asciiSnippet(text, query, start, end, tokens);
+    if (match) return match;
+  }
   renderer ??= createRenderer();
   return renderer.match(...args);
 }

@@ -92,18 +92,25 @@ export function clearReadBurst() {
   units = 0;
 }
 function remember(key: string, text: string) {
-  if (text.length > 256 * 1024) return;
-  if (burst.size >= 32 || units + text.length > 2 * 1024 * 1024) clearReadBurst();
+  // Stop admitting entries at capacity. Flushing here would evict every
+  // hot result on every keystroke for a working set just over the budget.
+  if (text.length > 1024 * 1024 || burst.size >= 32 || units + text.length > 6 * 1024 * 1024)
+    return;
   expiry ??= setTimeout(clearReadBurst, 2000).unref();
   burst.set(key, text);
   units += text.length;
 }
 
 function verifiedText(reads: Reads, path: string, row: Snapshot) {
-  if (reads.resolve) return reads.resolve(path, row.hash);
+  if (reads.resolve) {
+    const text = reads.resolve(path, row.hash);
+    return text !== null && digest(text) === row.content_hash ? text : null;
+  }
   const current = reads.files.read(path);
   if (current === null || digest(current) !== row.hash) return null;
-  return restore(current.slice(row.body_start), row.parts);
+  if (!row.body_start && !row.parts && row.hash === row.content_hash) return current;
+  const text = restore(current.slice(row.body_start), row.parts);
+  return digest(text) === row.content_hash ? text : null;
 }
 export function documentText(db: DB, path: string): Projection {
   const reads = scope.getStore();
@@ -124,11 +131,8 @@ export function documentText(db: DB, path: string): Projection {
         : null;
     text = key ? (burst.get(key) ?? null) : null;
     if (text === null) {
-      const candidate = verifiedText(reads, path, row);
-      if (candidate !== null && digest(candidate) === row.content_hash) {
-        text = candidate;
-        if (key) remember(key, text);
-      }
+      text = verifiedText(reads, path, row);
+      if (key && text !== null) remember(key, text);
     }
     reads.dependencies.set(path, text === null ? '' : fingerprint);
   } catch {
