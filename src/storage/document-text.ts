@@ -54,7 +54,7 @@ interface Reads {
   files: ReturnType<typeof createNoteSourceReader>;
   dependencies: Map<string, string>;
 }
-const scope = new AsyncLocalStorage<Reads>();
+const scope = new AsyncLocalStorage<Reads | undefined>();
 
 export function withDocumentReads<T>(operation: () => T, resolve?: ProjectionReader): T {
   return scope.run(
@@ -96,7 +96,8 @@ function remember(key: string, text: string, projected: boolean) {
   // hot result on every keystroke for a working set just over the budget.
   if (text.length > 1024 * 1024 || burst.size >= 32 || units + text.length > 6 * 1024 * 1024)
     return;
-  expiry ??= setTimeout(clearReadBurst, 2000).unref();
+  // A timer inherits AsyncLocalStorage, including the entire request cache.
+  expiry ??= scope.run(undefined, () => setTimeout(clearReadBurst, 2000).unref());
   // A slice excluding frontmatter or hidden ranges can otherwise retain
   // its entire unfiltered backing string outside this request.
   burst.set(key, projected ? Buffer.from(text, 'utf16le').toString('utf16le') : text);
