@@ -163,7 +163,7 @@ it('publishes, retrieves and replaces paged sources, keeping the last edition on
   const { preparePublication, publishDocument } = await import('../src/indexing/indexer.js');
   const { searchBm25 } = await import('../src/search/searcher.js');
   const { withDocumentReads } = await import('../src/storage/document-text.js');
-  const first = 'same repeated phrase. '.repeat(6);
+  const first = 'same repeated phrase. ' + 'ordinary words. '.repeat(30);
   const region = [10, 20, 90, 120] as const;
   const extract = (word: string) => {
     const second = 'same repeated phrase. ' + word + ' in the second paragraph.';
@@ -209,6 +209,9 @@ it('publishes, retrieves and replaces paged sources, keeping the last edition on
       fragment: 'same repeated phrase. uniqueone in the second paragraph.',
     });
     assert.equal(find('repeated')[0]?.location?.page, 1);
+    const [combined] = find('repeated uniqueone');
+    assert.match(combined!.snippet, /uniqueone/);
+    assert.deepEqual(combined?.location, hit.location);
     await assert.rejects(index('two', fail), /Extractor unavailable/);
     assert.deepEqual(find('uniqueone'), [hit]);
     assert.deepEqual(find('uniquetwo'), []);

@@ -1,6 +1,28 @@
 import Database from 'better-sqlite3';
 import { withSqliteNativeBinding } from '../runtime/sqlite-binding.js';
 
+// SQLite may prefer a later window containing more distinct terms.
+// Locate its marked hits, discounting the delimiters on earlier pages.
+function windowOffset(marked: string, snippet: string, start: string, end: string): number {
+  const window = snippet.replace(/^\.\.\.|\.\.\.$/g, '');
+  const index = marked.indexOf(window);
+  if (index < 0 || !window.includes(start)) return -1;
+  let first = -1;
+  let removed = 0;
+  for (let pos = marked.indexOf(start); pos >= 0 && pos < index + window.length;) {
+    const close = marked.indexOf(end, pos + start.length);
+    if (close < 0) break;
+    if (pos >= index) {
+      if (first < 0) first = pos - removed;
+      const hit = marked.slice(pos, close + end.length);
+      if (marked.indexOf(hit) === marked.lastIndexOf(hit)) return pos - removed;
+    }
+    removed += start.length + end.length;
+    pos = marked.indexOf(start, close + end.length);
+  }
+  return first;
+}
+
 // Contentless FTS returns NULL for snippet(). Use the same tokenizer and
 // auxiliary functions over the selected row. Only terms and positions survive
 // a call. The external-content view sees the verified projection synchronously.
@@ -57,7 +79,10 @@ function createRenderer() {
       const marked = locate
         ? (highlight.get(start, end, id, query) as string | undefined)
         : undefined;
-      return { snippet: snippet ?? '', offset: marked?.indexOf(start) ?? -1 };
+      return {
+        snippet: snippet ?? '',
+        offset: marked && snippet ? windowOffset(marked, snippet, start, end) : -1,
+      };
     } finally {
       current = null;
       if (size > budget) clear();
