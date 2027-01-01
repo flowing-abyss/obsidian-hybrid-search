@@ -4,7 +4,12 @@ import { readdirSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CONTENT_POLICY_IDENTITY } from '../content/content-ignore.js';
-import { markdownDocument, markdownTargets, type DocumentTargets } from '../content/document.js';
+import {
+  markdownDocument,
+  markdownTargets,
+  type DocumentSource,
+  type DocumentTargets,
+} from '../content/document.js';
 import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
 import { parseWikilinks } from '../content/note-extractor.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
@@ -253,15 +258,10 @@ export function scanVault(
 }
 
 export type PreparedFile =
-  | {
+  | (Awaited<ReturnType<typeof preparePublication>> & {
       kind: 'prepared';
-      note: PreparedIndexNote;
-      frontmatterRaw: string;
-      modelName: string;
-      contentPolicySignature: string;
-      chunkPolicy?: ChunkPolicy;
       fingerprint: { mtimeMs: number; size: number };
-    }
+    })
   | { kind: 'unchanged'; path: string; mtime: number; updateMtime: boolean }
   | { kind: 'ignored' }
   | { kind: 'missing'; path: string };
@@ -345,10 +345,8 @@ async function prepareIndexSource(
   hash: string,
 ): Promise<Extract<PreparedFile, { kind: 'prepared' }>> {
   const relPath = toVaultRelativePath(fullPath);
-  const modelName = activeModelName();
-  const contentPolicySignature = contentPolicyForRun(run);
   const filter = run.contentFilter;
-  const note = await prepareDocument(
+  const publication = await preparePublication(
     run,
     {
       path: relPath,
@@ -366,13 +364,42 @@ async function prepareIndexSource(
   );
   return {
     kind: 'prepared',
-    frontmatterRaw: note.frontmatterRaw ?? '',
+    fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
+    ...publication,
+  };
+}
+
+/** Prepare outside the write transaction. Keep provenance paired with the accepted leaves. */
+export async function preparePublication(
+  run: IndexRunContext,
+  source: DocumentSource,
+  contextLength: number,
+) {
+  const modelName = activeModelName();
+  const contentPolicySignature = contentPolicyForRun(run);
+  const chunkPolicy = run.chunkPolicy;
+  const note = await prepareDocument(run, source, contextLength);
+  return {
+    note,
     modelName,
     contentPolicySignature,
-    chunkPolicy: run.chunkPolicy,
-    fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
-    note,
+    chunkPolicy,
+    frontmatterRaw: note.frontmatterRaw ?? '',
   };
+}
+
+export function publishDocument(
+  run: IndexRunContext,
+  prepared: Awaited<ReturnType<typeof preparePublication>>,
+): void {
+  assertIndexRun(run);
+  const { note, modelName, contentPolicySignature, chunkPolicy } = prepared;
+  commitIndexedNote(
+    run.lease,
+    note,
+    { modelName, contentPolicySignature, chunkPolicy },
+    resolvePreparedReferences(note, prepared.frontmatterRaw),
+  );
 }
 
 export function createPreparedReferenceResolver(rows: ReturnType<typeof readWikiCatalogRows>) {
@@ -499,16 +526,7 @@ export async function indexFile(
             deleteNote(run.lease, prepared.note.path, true);
             return 'skipped' as const;
           }
-          commitIndexedNote(
-            run.lease,
-            prepared.note,
-            {
-              modelName: prepared.modelName,
-              contentPolicySignature: prepared.contentPolicySignature,
-              chunkPolicy: prepared.chunkPolicy,
-            },
-            resolvePreparedReferences(prepared.note, prepared.frontmatterRaw),
-          );
+          publishDocument(run, prepared);
           return 'indexed' as const;
         }),
       );

@@ -321,6 +321,7 @@ function runMigrations(db: DB): void {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_links_to ON links(to_path);
     CREATE INDEX IF NOT EXISTS idx_markdown_links_to ON markdown_links(to_path);
+    CREATE INDEX IF NOT EXISTS idx_chunk_pages ON chunks(note_id) WHERE page IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_chunks_note_chunk_index ON chunks(note_id, chunk_index);
   `);
 

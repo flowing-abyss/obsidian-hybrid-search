@@ -186,7 +186,7 @@ export async function prepareDocument(
     aliases: doc.aliases,
     frontmatter: doc.frontmatter,
     frontmatterRaw: doc.frontmatterRaw,
-    targets: doc.targets,
+    targets: doc.targets ?? { wiki: [], local: [], urls: [] },
     bodyStart: doc.bodyStart,
     parts: projectionParts(doc.projection),
     chunks: embeddedChunks.map(({ chunk, embedding }) => ({

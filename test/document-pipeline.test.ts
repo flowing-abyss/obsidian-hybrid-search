@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeEach, it, vi } from 'vitest';
@@ -151,6 +151,89 @@ it('uses a bounded indexed preview, never current text or stale anchors after re
   storage.closeDb();
   storage.openDb();
   assert.equal((await search('oldneedle', options))[0]?.snippet, stale.snippet);
+  mkdirSync(file);
+  assert.throws(() => readNotes([name]), /EISDIR/);
+  assert.equal((await search('oldneedle', options))[0]?.snippet, stale.snippet);
+  rmSync(file, { recursive: true });
   writeFileSync(file, original);
   assert.deepEqual((await search('oldneedle', options))[0], hit);
+});
+
+it('publishes, retrieves and replaces paged sources, keeping the last edition on extraction failure', async () => {
+  const { preparePublication, publishDocument } = await import('../src/indexing/indexer.js');
+  const { searchBm25 } = await import('../src/search/searcher.js');
+  const { withDocumentReads } = await import('../src/storage/document-text.js');
+  const first = 'same repeated phrase. '.repeat(6);
+  const region = [10, 20, 90, 120] as const;
+  const extract = (word: string) => {
+    const second = 'same repeated phrase. ' + word + ' in the second paragraph.';
+    const text = first + '\n' + second;
+    return {
+      title: 'Book',
+      text,
+      segments: [
+        { start: 0, end: first.length, page: 1 },
+        { start: first.length + 1, end: text.length, page: 2, region },
+      ],
+    };
+  };
+  const editions = new Map([
+    ['one', extract('uniqueone')],
+    ['two', extract('uniquetwo')],
+  ]);
+  function find(word: string) {
+    return withDocumentReads(
+      () => searchBm25(word, 5, 80, true),
+      (id, version) => (id === 'book' ? (editions.get(version)?.text ?? null) : null),
+    );
+  }
+  const fail = () => {
+    throw new Error('Extractor unavailable');
+  };
+  await storage.withTestIndexRun(async (run) => {
+    const index = async (version: string, read = () => editions.get(version)!) => {
+      const prepared = await preparePublication(
+        run,
+        { path: 'book', version, mtime: 1, extract: read },
+        512,
+      );
+      publishDocument(run, prepared);
+    };
+    await index('one');
+    const [hit] = find('uniqueone');
+    assert.ok(hit && hit.score > 0);
+    assert.match(hit.snippet, /uniqueone/);
+    assert.deepEqual(hit.location, {
+      page: 2,
+      region,
+      fragment: 'same repeated phrase. uniqueone in the second paragraph.',
+    });
+    assert.equal(find('repeated')[0]?.location?.page, 1);
+    await assert.rejects(index('two', fail), /Extractor unavailable/);
+    assert.deepEqual(find('uniqueone'), [hit]);
+    assert.deepEqual(find('uniquetwo'), []);
+    assert.equal(storage.getNoteByPath('book')?.hash, 'one');
+    await index('two', () => {
+      try {
+        return fail();
+      } catch {
+        return editions.get('two')!;
+      }
+    });
+    assert.deepEqual(find('uniqueone'), []);
+    assert.equal(storage.getNoteByPath('book')?.hash, 'two');
+    const prepared = await preparePublication(
+      run,
+      { path: 'book', version: 'one', mtime: 1, extract: () => editions.get('one')! },
+      512,
+    );
+    assert.throws(
+      () => publishDocument({ ...run, signal: AbortSignal.abort() }, prepared),
+      /abort/i,
+    );
+  });
+  storage.closeDb();
+  storage.openDb();
+  assert.equal(find('uniquetwo')[0]?.location?.page, 2);
+  assert.deepEqual(find('uniqueone'), []);
 });

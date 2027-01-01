@@ -153,6 +153,7 @@ export interface SearchOptions {
 }
 
 interface RawResult {
+  location?: import('../storage/search-queries.js').PageMatch;
   path: string;
   title: string;
   tags: string;
@@ -214,7 +215,7 @@ function toSearchResult(r: RawResult): SearchResult {
   if (r.scores.semantic != null) matchedBy.push('semantic');
   if (r.scores.bm25 != null) matchedBy.push('bm25');
   if (r.scores.fuzzy_title != null) matchedBy.push('title');
-  const { chunkText: _chunkText, ...rest } = r;
+  const { chunkText: _chunkText, location: _location, ...rest } = r;
   return {
     ...rest,
     tags,
@@ -302,6 +303,7 @@ export function searchBm25(
       title: row.title ?? '',
       tags: row.tags ?? '[]',
       aliases: row.aliases,
+      ...(row.location ? { location: row.location } : {}),
       snippet: stripSnippetMarkers(row.snippet ?? '', SNIPPET_MARK_START, SNIPPET_MARK_END),
       score: Math.max(0, Math.abs(row.rank) / (1 + Math.abs(row.rank))),
       scores: {

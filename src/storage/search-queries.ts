@@ -3,7 +3,14 @@ import { assertEmbeddingModelCompatible, getDb } from './db.js';
 import { documentText, fragmentText, type FragmentRow } from './document-text.js';
 import { renderMatch } from './snippets.js';
 
+export interface PageMatch {
+  page: number;
+  region?: readonly [number, number, number, number];
+  fragment: string;
+}
 type FtsRow = {
+  location?: PageMatch;
+
   path: string;
   title: string;
   tags: string;
@@ -41,8 +48,8 @@ export function prepareBm25Rows(
   const db = getDb();
   const numTokens = Math.max(10, Math.ceil(snippetLength / 4));
   const filter = filterFragment(predicate);
-  const stmt = db.prepare<Array<string | number>, Omit<FtsRow, 'snippet'>>(`
-    SELECT n.path,n.title,n.tags,n.aliases,bm25(notes_fts_bm25,10.0,5.0,1.0) AS rank
+  const stmt = db.prepare<Array<string | number>, Omit<FtsRow, 'snippet'> & { paged: number }>(`
+    SELECT n.path,n.title,n.tags,n.aliases,EXISTS(SELECT 1 FROM chunks c WHERE c.note_id=n.id AND c.page IS NOT NULL) AS paged,bm25(notes_fts_bm25,10.0,5.0,1.0) AS rank
     FROM notes_fts_bm25 JOIN notes n ON n.id=notes_fts_bm25.rowid
     WHERE notes_fts_bm25 MATCH ?${filter.clause}
     ORDER BY rank LIMIT ?
@@ -50,12 +57,35 @@ export function prepareBm25Rows(
   return (ftsQuery) =>
     stmt.all(ftsQuery, ...filter.params, limit).map((row) => {
       const { text } = documentText(db, row.path);
-      const snippet =
-        text === null
-          ? ''
-          : renderMatch(row, text, ftsQuery, markStart, markEnd, numTokens).snippet;
-      return { ...row, snippet };
+      if (text === null) return { ...row, snippet: '' };
+      const { snippet, offset } = renderMatch(
+        row,
+        text,
+        ftsQuery,
+        markStart,
+        markEnd,
+        numTokens,
+        row.paged === 1,
+      );
+      const location = offset < 0 ? undefined : locatePage(row.path, text, offset);
+      return { ...row, snippet, location };
     });
+}
+
+function locatePage(path: string, text: string, offset: number): PageMatch | undefined {
+  const row = getDb()
+    .prepare(
+      `SELECT c.page,c.region,c.start,c.end FROM chunks c JOIN notes n ON n.id=c.note_id
+ WHERE n.path=? AND c.start<=? AND c.end>? AND c.page IS NOT NULL ORDER BY c.chunk_index LIMIT 1`,
+    )
+    .get(path, offset, offset) as
+    { page: number; region: string | null; start: number; end: number } | undefined;
+  if (!row) return;
+  return {
+    page: row.page,
+    region: row.region ? (JSON.parse(row.region) as PageMatch['region']) : undefined,
+    fragment: text.slice(row.start, row.end),
+  };
 }
 
 export function findExactAliasRows(query: string, limit: number, predicate?: FilterPredicate) {

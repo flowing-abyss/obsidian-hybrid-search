@@ -96,7 +96,7 @@ export function createNoteSourceReader(vaultPath: string): NoteSourceReader {
         });
       throw readError(notePath, error);
     }
-    throw readError(notePath, new Error('Source is a directory'));
+    throw readError(notePath, { code: 'EISDIR' });
   };
   return {
     fingerprint(notePath) {
