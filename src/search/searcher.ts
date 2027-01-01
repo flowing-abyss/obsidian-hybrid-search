@@ -1030,8 +1030,9 @@ function cacheKey(input: string, options: SearchOptions): string {
 export async function search(input: string, options: SearchOptions = {}): Promise<SearchResult[]> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const version = getDbVersion();
+    const generation = getIndexVersion();
     const results = await withDocumentReads(() => runSearch(input, options));
-    if (getDbVersion() === version) return results;
+    if (getDbVersion() === version && generation === getIndexVersion()) return results;
   }
   throw new Error('The index changed repeatedly during search. Retry the query.');
 }

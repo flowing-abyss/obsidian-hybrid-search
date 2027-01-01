@@ -290,3 +290,40 @@ it('isolates repeated FTS terms by row, including after resetting the scratch in
     assert.ok(result.snippet.endsWith('distinct' + i + ' [samephrase].'), result.snippet);
   }
 });
+
+it('separates cached hits after reopening another vault at the same database version', async () => {
+  const alternate = mkdtempSync(path.join(tmpdir(), 'ohs-second-root-'));
+  const versions: number[] = [];
+  try {
+    for (const [root, name] of [
+      [vault, 'first.md'],
+      [alternate, 'other.md'],
+    ] as const) {
+      storage.closeDb();
+      vi.stubEnv('OBSIDIAN_VAULT_PATH', root);
+      storage.openDb();
+      storage.initVecTable(4);
+      storage.upsertSearchNote({
+        path: name,
+        title: 'Shared',
+        tags: ['control'],
+        mtime: 1,
+        hash: name,
+        content: name.repeat(100) + ' cacheprobe',
+        chunks: [],
+      });
+      versions.push(storage.getDbVersion());
+      assert.equal((await search('Shared', { mode: 'title' }))[0]?.path, name);
+      assert.equal((await search('', { tag: 'control' }))[0]?.path, name);
+      assert.equal(
+        (await search('cacheprobe', { mode: 'fulltext', snippetLength: 0 }))[0]?.path,
+        name,
+      );
+    }
+    assert.equal(versions[0], versions[1]);
+  } finally {
+    storage.closeDb();
+    vi.stubEnv('OBSIDIAN_VAULT_PATH', vault);
+    rmSync(alternate, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,7 @@ import {
   withProjection,
   type FragmentRow,
 } from './document-text.js';
+import { bumpIndexVersion } from './index-state.js';
 import { closeRenderer } from './snippets.js';
 
 import {
@@ -747,6 +748,8 @@ export function getDb(): DB {
 
 export function closeDb(): void {
   if (!_db) return;
+  // Another connection can have exactly the same persisted generation.
+  bumpIndexVersion();
   clearReadBurst();
   closeRenderer();
   _db.close();
