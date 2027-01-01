@@ -222,3 +222,15 @@ it('preserves the original preparation error and its diagnostic code during a fu
     await service.close();
   }
 });
+
+it('replaces an equal-length source even when the editor restores mtime', async () => {
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    const edited = 'Original safe snapshot.'.replace('safe', 'next');
+    writeFileSync(file, edited);
+    utimesSync(file, 1, 1);
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest(edited));
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+  });
+});

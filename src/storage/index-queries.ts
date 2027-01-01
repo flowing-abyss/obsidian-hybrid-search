@@ -91,9 +91,16 @@ export function getExistingNotePathSet(): Set<string> {
   return new Set(rows.map((row) => row.path));
 }
 
-export function updateNoteMtime(lease: IndexLease, mtime: number, relPath: string): void {
+export function updateNoteMtime(
+  lease: IndexLease,
+  mtime: number,
+  relPath: string,
+  ctime?: number,
+): void {
   return withIndexMutation(lease, () => {
-    getDb().prepare('UPDATE notes SET mtime = ? WHERE path = ?').run(mtime, relPath);
+    getDb()
+      .prepare('UPDATE notes SET mtime = ?, source_ctime=? WHERE path = ?')
+      .run(mtime, ctime ?? null, relPath);
   });
 }
 

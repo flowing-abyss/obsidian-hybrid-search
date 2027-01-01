@@ -263,6 +263,7 @@ function runMigrations(db: DB): void {
       title   TEXT,
       tags    TEXT,
       content_hash TEXT NOT NULL,
+      source_ctime REAL,
       body_start INTEGER NOT NULL,
       parts TEXT,
       excerpt TEXT NOT NULL,
@@ -859,6 +860,7 @@ function batchPaths(paths: string[]): string[][] {
 }
 
 interface NoteMeta {
+  source_ctime: number | null;
   mtime: number;
   hash: string;
 }
@@ -882,7 +884,7 @@ export function getNoteMeta(path: string): NoteMeta | undefined {
   const db = getDb();
   return db
     .prepare(
-      'SELECT mtime, hash FROM notes WHERE path = ? AND NOT EXISTS (SELECT 1 FROM index_repair_notes WHERE path=notes.path)',
+      'SELECT mtime, hash,source_ctime FROM notes WHERE path = ? AND NOT EXISTS (SELECT 1 FROM index_repair_notes WHERE path=notes.path)',
     )
     .get(path) as NoteMeta | undefined;
 }
@@ -918,6 +920,7 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
 }
 
 export interface PreparedIndexNote {
+  sourceCtime?: number;
   path: string;
   title: string;
   tags: string[];
@@ -1131,6 +1134,7 @@ function writeDocument(
     JSON.stringify(note.tags),
     aliases,
     digest(note.content),
+    note.sourceCtime ?? null,
     note.bodyStart ?? 0,
     note.parts ? JSON.stringify(note.parts) : null,
     preview(note.content),
@@ -1143,7 +1147,7 @@ function writeDocument(
   return withProjection(db, note.content, () => {
     if (id !== undefined) {
       db.prepare(
-        `UPDATE notes SET title=?, tags=?, aliases=?, content_hash=?, body_start=?, parts=?, excerpt=?, targets=?,
+        `UPDATE notes SET title=?, tags=?, aliases=?, content_hash=?, source_ctime=?, body_start=?, parts=?, excerpt=?, targets=?,
  frontmatter=?,mtime=?,hash=?,embedding_context=? WHERE id=?`,
       ).run(...values, id);
       return id;
@@ -1151,8 +1155,8 @@ function writeDocument(
     return Number(
       db
         .prepare(
-          `INSERT INTO notes(title,tags,aliases,content_hash,body_start,parts,excerpt,targets,frontmatter,mtime,hash,embedding_context,path)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO notes(title,tags,aliases,content_hash,source_ctime,body_start,parts,excerpt,targets,frontmatter,mtime,hash,embedding_context,path)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(...values, note.path).lastInsertRowid,
     );

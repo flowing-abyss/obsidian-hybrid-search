@@ -89,7 +89,12 @@ export async function rebuildIndex(
             } catch {
               return;
             }
-            if (existing && existing.mtime === current.mtimeMs && existing.size === current.size)
+            if (
+              existing &&
+              existing.mtime === current.mtimeMs &&
+              existing.note.sourceCtime === current.ctimeMs &&
+              existing.size === current.size
+            )
               return;
             const prepared = await prepareIndexFile(
               preparationRun,
@@ -147,7 +152,12 @@ export async function rebuildIndex(
               const row = byPath.get(relative);
               try {
                 const stat = statSync(file);
-                return row && row.mtime === stat.mtimeMs && row.size === stat.size;
+                return (
+                  row &&
+                  row.mtime === stat.mtimeMs &&
+                  row.note.sourceCtime === stat.ctimeMs &&
+                  row.size === stat.size
+                );
               } catch (error) {
                 if (
                   error &&

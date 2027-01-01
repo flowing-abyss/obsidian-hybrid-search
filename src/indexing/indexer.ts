@@ -260,9 +260,9 @@ export function scanVault(
 export type PreparedFile =
   | (Awaited<ReturnType<typeof preparePublication>> & {
       kind: 'prepared';
-      fingerprint: { mtimeMs: number; size: number };
+      fingerprint: { mtimeMs: number; ctimeMs: number; size: number };
     })
-  | { kind: 'unchanged'; path: string; mtime: number; updateMtime: boolean }
+  | { kind: 'unchanged'; path: string; mtime: number; ctime: number; updateMtime: boolean }
   | { kind: 'ignored' }
   | { kind: 'missing'; path: string };
 
@@ -279,7 +279,12 @@ async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const raw = await readFile(fullPath, 'utf-8');
     const current = statSync(fullPath);
-    if (current.mtimeMs === stat.mtimeMs && current.size === stat.size) return { stat, raw };
+    if (
+      current.mtimeMs === stat.mtimeMs &&
+      current.ctimeMs === stat.ctimeMs &&
+      current.size === stat.size
+    )
+      return { stat, raw };
     stat = current;
   }
   throw new Error(
@@ -313,13 +318,25 @@ async function prepareIndexFileWithSource(
   try {
     stat = statSync(fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
-    if (existing && existing.mtime === stat.mtimeMs) {
-      return { kind: 'unchanged', path: relPath, mtime: stat.mtimeMs, updateMtime: false };
+    if (existing && existing.mtime === stat.mtimeMs && existing.source_ctime === stat.ctimeMs) {
+      return {
+        kind: 'unchanged',
+        path: relPath,
+        mtime: stat.mtimeMs,
+        ctime: stat.ctimeMs,
+        updateMtime: false,
+      };
     }
     ({ stat, raw } = await readStableSource(fullPath, stat));
     hash = createHash('sha256').update(raw).digest('hex');
     if (existing && existing.hash === hash) {
-      return { kind: 'unchanged', path: relPath, mtime: stat.mtimeMs, updateMtime: true };
+      return {
+        kind: 'unchanged',
+        path: relPath,
+        mtime: stat.mtimeMs,
+        ctime: stat.ctimeMs,
+        updateMtime: true,
+      };
     }
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
@@ -362,9 +379,10 @@ async function prepareIndexSource(
     },
     contextLength,
   );
+  publication.note.sourceCtime = stat.ctimeMs;
   return {
     kind: 'prepared',
-    fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
+    fingerprint: { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size },
     ...publication,
   };
 }
@@ -495,7 +513,8 @@ export async function indexFile(
         throw new Error(`ENOENT: note no longer exists, ${prepared.path}`);
       }
       if (prepared.kind === 'unchanged') {
-        if (prepared.updateMtime) updateNoteMtime(run.lease, prepared.mtime, prepared.path);
+        if (prepared.updateMtime)
+          updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
         return 'skipped';
       }
       attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint);
@@ -515,6 +534,7 @@ export async function indexFile(
           }
           if (
             current.mtimeMs !== prepared.fingerprint.mtimeMs ||
+            current.ctimeMs !== prepared.fingerprint.ctimeMs ||
             current.size !== prepared.fingerprint.size
           )
             return 'changed' as const;
@@ -856,9 +876,9 @@ function fileFingerprint(fullPath: string, run: IndexRunContext): string {
 
 function sourceFingerprint(
   run: IndexRunContext,
-  stat: Pick<Stats, 'mtimeMs' | 'size'> | undefined,
+  stat: Pick<Stats, 'mtimeMs' | 'ctimeMs' | 'size'> | undefined,
 ): string {
-  const fingerprint = stat ? `${stat.mtimeMs}:${stat.size}` : 'missing';
+  const fingerprint = stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : 'missing';
   return `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`;
 }
 
