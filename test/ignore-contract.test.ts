@@ -908,13 +908,15 @@ describe('issue #55 – index entry points and saved-version migration', () => {
     for (const rel of [...kept, removed]) {
       const raw = '# Saved\n\nBody of ' + rel;
       write(rel, raw);
+      const stat = statSync(path.join(vaultDir, rel));
       upsertNote({
         path: rel,
         title: rel,
         tags: [],
         content: raw,
         hash: createHash('sha256').update(raw).digest('hex'),
-        mtime: statSync(path.join(vaultDir, rel)).mtimeMs,
+        mtime: stat.mtimeMs,
+        sourceCtime: stat.ctimeMs,
         chunks: [{ text: raw, embedding: EMBEDDING }],
       });
     }
