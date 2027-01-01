@@ -184,6 +184,22 @@ type VectorMetadata = FragmentRow & {
   aliases: string | null;
 };
 
+// Rows are ordered by distance, chunk index and note ID. When vec0
+// fills the window, unseen chunks can tie the last row, including a better
+// chunk of a visible note. Only strictly closer minima are final.
+function certified(rows: VectorHit[], k: number, limit: number) {
+  const cutoff = rows.length === k ? rows[k - 1]!.distance : undefined;
+  const seen = new Set<number>();
+  const result = [];
+  for (const row of rows) {
+    if (row.distance === cutoff || result.length === limit) break;
+    if (seen.has(row.note_id)) continue;
+    seen.add(row.note_id);
+    result.push(row);
+  }
+  return result;
+}
+
 export function createVectorReader(
   queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
@@ -217,84 +233,115 @@ export function createVectorReader(
     extraParams.push(excludeLinkedFrom, excludeLinkedFrom);
   }
 
-  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  // Evaluate tag/link predicates once per note before walking its chunk index.
-  const eligible = `FROM notes n2 CROSS JOIN chunks c2 ON c2.note_id = n2.id`;
-  const restriction = where ? `AND vc.chunk_id IN (SELECT c2.id ${eligible} ${where})` : '';
   const db = getDb();
 
-  // A full window with too few documents or a tie at the cutoff cannot certify
-  // the top documents. Rank all eligible chunks in SQLite for that source only.
-  function exact(query: Float32Array) {
-    return db
-      .prepare(
-        `
-      WITH distances AS MATERIALIZED (
-        SELECT c2.id AS chunk_id, c2.note_id, c2.chunk_index,
-               vec_distance_l2(vc.embedding, ?) AS distance
-        ${eligible} JOIN vec_chunks vc ON vc.chunk_id = c2.id ${where}
-      ), ranked AS (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY distance, chunk_index) AS rn
-        FROM distances
-      )
-      SELECT chunk_id, distance, note_id, chunk_index FROM ranked WHERE rn = 1
-      ORDER BY distance, chunk_index, note_id LIMIT ?
-    `,
-      )
-      .all(query, ...extraParams, limit) as VectorHit[];
+  function eligible(excluded: number[]) {
+    const clauses = excluded.length
+      ? [...conditions, `n2.id NOT IN (${excluded.map(() => '?').join(',')})`]
+      : conditions;
+    return {
+      where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',
+      params: [...extraParams, ...excluded],
+    };
+  }
+
+  function windows(batch: readonly Float32Array[], k: number, excluded: number[]) {
+    const { where, params } = eligible(excluded);
+    const restriction = where
+      ? `AND vc.chunk_id IN (
+      SELECT c2.id FROM notes n2 CROSS JOIN chunks c2 ON c2.note_id = n2.id ${where}
+    )`
+      : '';
+    const values = batch.map((_, i) => `(${i}, ?)`).join(',');
+    const rows = prepareRead<VectorHit & { i: number }>(
+      db,
+      `WITH input(i,q) AS (VALUES ${values})
+      SELECT input.i, vc.chunk_id, vc.distance, c.note_id, c.chunk_index
+      FROM input CROSS JOIN vec_chunks vc JOIN chunks c ON c.id=vc.chunk_id
+      WHERE vc.embedding MATCH input.q AND k = ? ${restriction}
+      ORDER BY input.i, vc.distance, c.chunk_index, c.note_id`,
+    ).all(...batch, k, ...params);
+    const pools = batch.map((): VectorHit[] => []);
+    for (const row of rows) pools[row.i]!.push(row);
+    return pools;
+  }
+
+  // Resolve ties and saturated windows exactly. Retain one ranked chunk
+  // per note instead of materializing and sorting all eligible distances.
+  function exact(query: Float32Array, excluded: number[]) {
+    const { where, params } = eligible(excluded);
+    return prepareRead<VectorHit>(
+      db,
+      `
+      SELECT c.id AS chunk_id, vec_distance_l2(vc.embedding, ?) AS distance,
+             c.note_id, c.chunk_index
+      FROM notes n2 CROSS JOIN chunks c ON c.id = (
+        SELECT c2.id FROM chunks c2 CROSS JOIN vec_chunks v ON v.chunk_id=c2.id
+        WHERE c2.note_id=n2.id
+        ORDER BY vec_distance_l2(v.embedding, ?), c2.chunk_index LIMIT 1
+      ) CROSS JOIN vec_chunks vc ON vc.chunk_id=c.id
+      ${where} ORDER BY distance, c.chunk_index, n2.id LIMIT ?`,
+    ).all(query, query, ...params, limit - excluded.length);
   }
 
   return db.transaction(() => {
     assertEmbeddingModelCompatible(modelName);
     const queries = queryEmbedding instanceof Float32Array ? [queryEmbedding] : queryEmbedding;
     const k = Math.min(limit * 5, VEC_MAX_K);
-    // Share SQLite's eligible-id list across source vectors. Bound both the
-    // number of bindings and the intermediate rows crossing into JS.
+    // Share SQLite's eligible-id list across source vectors and bound the
+    // number of bindings and intermediate rows crossing into JS.
     const batchSize = Math.min(64, Math.floor(VEC_MAX_K / k));
     const winners = new Map<number, VectorHit>();
+    const ordered = () =>
+      [...winners.values()].sort((a, b) => a.distance - b.distance).slice(0, limit);
     let eligibleCount: number | undefined;
+
+    function nearest(query: Float32Array, pool: VectorHit[]) {
+      const best = certified(pool, k, limit);
+      if (pool.length < k || best.length === limit) return best;
+      const ids = best.map((hit) => hit.note_id);
+      if (eligibleCount === undefined) {
+        const { where, params } = eligible([]);
+        eligibleCount = db
+          .prepare(`SELECT count(*) FROM notes n2 ${where}`)
+          .pluck()
+          .get(...params) as number;
+      }
+      if (eligibleCount === best.length) return best;
+      // A concentrated book can fill even the largest vec0 window. Retry
+      // once without certified documents, preserving all other predicates.
+      if (ids.length && eligibleCount > limit && limit < VEC_MAX_K) {
+        const retry = windows([query], k, ids)[0]!;
+        const more = certified(retry, k, limit - best.length);
+        best.push(...more);
+        if (retry.length < k || best.length === limit) return best;
+      }
+      return best.concat(
+        exact(
+          query,
+          best.map((hit) => hit.note_id),
+        ),
+      );
+    }
+
     for (let offset = 0; offset < queries.length; offset += batchSize) {
       const batch = queries.slice(offset, offset + batchSize);
-      const values = batch.map((_, i) => `(${i}, ?)`).join(',');
-      type Candidate = VectorHit & { i: number; hits: number; cutoff: number };
-      const rows = prepareRead(
-        db,
-        `
-        WITH input(i, q) AS (VALUES ${values}),
-        ranked AS (
-          SELECT input.i, vc.chunk_id, vc.distance, c.note_id, c.chunk_index,
-                 count(*) OVER source AS hits, max(vc.distance) OVER source AS cutoff,
-                 row_number() OVER (PARTITION BY input.i, c.note_id ORDER BY vc.distance, c.chunk_index) AS rn
-          FROM input CROSS JOIN vec_chunks vc JOIN chunks c ON c.id = vc.chunk_id
-          WHERE vc.embedding MATCH input.q AND k = ? ${restriction}
-          WINDOW source AS (PARTITION BY input.i)
-        ), docs AS (
-          SELECT *, row_number() OVER (PARTITION BY i ORDER BY distance, chunk_index, note_id) AS position
-          FROM ranked WHERE rn = 1
-        )
-        SELECT * FROM docs WHERE position <= ? ORDER BY i, position
-      `,
-      ).all(...batch, k, ...extraParams, limit) as Candidate[];
-      const pools = batch.map((): Candidate[] => []);
-      for (const row of rows) pools[row.i]!.push(row);
-      for (const [i, pool] of pools.entries()) {
-        const last = pool.at(-1);
-        // A narrow filter can admit fewer documents than requested. Once
-        // every eligible note is represented, only a boundary tie can matter.
-        if (last?.hits === k && pool.length < limit) {
-          eligibleCount ??= db
-            .prepare(`SELECT count(*) FROM notes n2 ${where}`)
-            .pluck()
-            .get(...extraParams) as number;
-        }
-        const incomplete =
-          last?.hits === k &&
-          (pool.length < Math.min(limit, eligibleCount ?? limit) || last.distance === last.cutoff);
-        const best = incomplete ? exact(batch[i]!) : pool;
-        for (const hit of best) {
+      for (const [i, pool] of windows(batch, k, []).entries()) {
+        for (const hit of nearest(batch[i]!, pool)) {
           const previous = winners.get(hit.note_id);
-          if (!previous || hit.distance < previous.distance) winners.set(hit.note_id, hit);
+          if (previous && previous.distance <= hit.distance) continue;
+          // Stable sort breaks ties by winning source, then chunk and note.
+          // An improved candidate belongs to this source, not its first one.
+          winners.delete(hit.note_id);
+          winners.set(hit.note_id, hit);
         }
+      }
+      // A discarded note already trails limit distinct notes. It can only
+      // re-enter via a strictly better pair in a later batch.
+      if (winners.size > 2 * limit) {
+        const keep = ordered();
+        winners.clear();
+        for (const hit of keep) winners.set(hit.note_id, hit);
       }
     }
 
@@ -306,16 +353,13 @@ export function createVectorReader(
       FROM chunks c JOIN notes n ON n.id = c.note_id WHERE c.id = ?
     `,
     );
-    return [...winners.values()]
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, limit)
-      .map(({ chunk_id, distance, note_id, chunk_index }) => ({
-        chunk_id,
-        distance,
-        note_id,
-        chunk_index,
-        ...(metadata.get(chunk_id) as VectorMetadata),
-      }));
+    return ordered().map(({ chunk_id, distance, note_id, chunk_index }) => ({
+      chunk_id,
+      distance,
+      note_id,
+      chunk_index,
+      ...(metadata.get(chunk_id) as VectorMetadata),
+    }));
   });
 }
 
