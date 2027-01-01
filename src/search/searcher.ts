@@ -154,6 +154,7 @@ export interface SearchOptions {
 
 interface RawResult {
   loadVector?: (result: RawResult) => void;
+  previewVector?: (result: RawResult) => void;
   loadLexical?: (result: RawResult) => void;
 
   location?: import('../storage/search-queries.js').PageMatch;
@@ -360,9 +361,18 @@ export function searchBm25(
 
 // Ranking uses identities and scores only. Resolve source versions at the last
 // point before a renderer or a reranker actually consumes the candidate text.
-function loadMatches(results: RawResult[]) {
+function loadMatches(results: RawResult[], reranking = false) {
   for (const result of results) {
-    result.loadVector?.(result);
+    // Across reformulations, display the last semantic match. The model
+    // consumes the first contributing result's chunk, or the usual first
+    // chunk fallback if that result was lexical only.
+    if (result.previewVector) {
+      if (reranking) result.loadVector?.(result);
+      const firstText = result.chunkText;
+      result.previewVector(result);
+      result.chunkText = firstText;
+      delete result.previewVector;
+    } else result.loadVector?.(result);
     result.loadLexical?.(result);
     delete result.loadVector;
     delete result.loadLexical;
@@ -647,21 +657,13 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
       const existing = scores.get(result.path);
       if (existing) {
         existing.rrfScore += rrfScore;
-        // Merge score details, prefer semantic snippet
         if (result.scores.semantic !== undefined) {
-          existing.result.snippet = result.snippet;
-          delete existing.result.hit;
+          existing.result.previewVector = result.loadVector;
           existing.result.scores.semantic = result.scores.semantic;
-          if (result.semanticAnchor) existing.result.semanticAnchor = result.semanticAnchor;
         }
         if (result.scores.bm25 !== undefined) {
-          if (result.loadLexical) existing.result.loadLexical = result.loadLexical;
+          existing.result.loadLexical = result.loadLexical;
           existing.result.scores.bm25 = result.scores.bm25;
-          if (!existing.result.scores.semantic) {
-            existing.result.snippet = result.snippet;
-            existing.result.hit = result.hit;
-          }
-          if (result.bm25Anchor) existing.result.bm25Anchor = result.bm25Anchor;
         }
         if (result.scores.fuzzy_title !== undefined) {
           existing.result.scores.fuzzy_title = result.scores.fuzzy_title;
@@ -1260,8 +1262,6 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
         ),
       ),
     );
-    // Resolve each query's own best snippet before merging repeated paths.
-    for (const group of perQueryResults) loadMatches(group);
     results = measureSearchStageSync('rrfFusion', () => rrfFusion(perQueryResults, 60));
     // Populate scores.hybrid on merged results (mirrors single-query hybrid path)
     for (const r of results) {
@@ -1398,7 +1398,7 @@ async function applyRerank(
   if (results.length <= 1) return results;
   try {
     const candidates = results.slice(0, candidateLimit);
-    loadMatches(candidates);
+    loadMatches(candidates, true);
     fetchMissingChunkTexts(candidates); // sync — better-sqlite3 has no async API
     const rerankScores = await reranker.scoreAll(
       query,
@@ -1459,7 +1459,7 @@ async function searchByQuery(
 
   if (mode === 'fulltext') {
     return measureSearchStageSync('bm25', () =>
-      searchBm25(query, limit, snippetLength, buildAnchors, predicate),
+      searchBm25(query, limit, snippetLength, buildAnchors, predicate, true),
     );
   }
 
