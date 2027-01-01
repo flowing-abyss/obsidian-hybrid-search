@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import * as sqliteVec from 'sqlite-vec';
 import { afterEach, beforeEach, it } from 'vitest';
+import type { SearchResult } from '../src/search/searcher.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(root, 'dist/src/cli.js');
@@ -133,9 +135,19 @@ function inspect<T>(read: (db: Database.Database) => T): T {
     db.close();
   }
 }
-function content(name = 'café.md') {
-  return inspect((db) => db.prepare('SELECT content FROM notes WHERE path=?').pluck().get(name)) as
-    string | undefined;
+function hasProjection(expected: string, name = 'café.md') {
+  const hash = inspect((db) =>
+    db.prepare('SELECT content_hash FROM notes WHERE path=?').pluck().get(name),
+  );
+  return hash === createHash('sha256').update(expected).digest('hex');
+}
+function hiddenMatches() {
+  return inspect((db) =>
+    db
+      .prepare("SELECT count(*) FROM notes_fts_bm25 WHERE notes_fts_bm25 MATCH 'hiddenneedle'")
+      .pluck()
+      .get(),
+  );
 }
 function policy() {
   return inspect((db) =>
@@ -198,6 +210,22 @@ async function mcp(patterns = '') {
   return { ...process, call };
 }
 
+async function searchFrom(reader: Awaited<ReturnType<typeof mcp>>) {
+  const response = (await reader.call('tools/call', {
+    name: 'search',
+    arguments: { query: 'planetary', mode: 'fulltext', anchors: true, snippet_length: 500 },
+  })) as { content: { text: string }[]; isError?: boolean };
+  assert.ok(!response.isError, JSON.stringify(response));
+  const { results } = JSON.parse(response.content[0]!.text) as { results: SearchResult[] };
+  assert.equal(results.length, 1);
+  const hit = results[0]!;
+  assert.equal(hit.path, 'café.md');
+  assert.equal(hit.primaryAnchorIndex, 0);
+  assert.equal(hit.previewAnchors?.[0]?.kind, 'bm25');
+  assert.match(hit.previewAnchors[0].matchText, /planetary/);
+  return response.content[0]!.text;
+}
+
 it('keeps old MCP processes as readers through enable and disable without policy ping-pong', async () => {
   const source = path.join(vault, 'café.md');
   writeFileSync(source, 'Visible planetary text.\n%%hiddenneedle%%');
@@ -206,14 +234,18 @@ it('keeps old MCP processes as readers through enable and disable without policy
   await waitUntil(() =>
     inspect((db) => !!db.prepare('SELECT token FROM index_owner').pluck().get()),
   );
+  assert.equal(hiddenMatches(), 1);
+  assert.match(await searchFrom(old), /hiddenneedle/);
   const firstFiltered = await mcp(rule);
-  await waitUntil(() => policy() !== 'none' && !content()?.includes('hiddenneedle'));
+  await waitUntil(() => policy() !== 'none' && hasProjection('Visible planetary text.\n'));
+  assert.equal(hiddenMatches(), 0);
+  assert.doesNotMatch(await searchFrom(old), /hiddenneedle/);
   const filteredPolicy = policy();
   await stop(firstFiltered);
   await waitUntil(() => old.stderr().includes('Content policy changed'));
   const filtered = await mcp(rule);
   writeFileSync(source, 'Edited planetary text.\n%%hiddenneedle%%');
-  await waitUntil(() => content()?.includes('Edited') === true);
+  await waitUntil(() => hasProjection('Edited planetary text.\n'));
   const baselineCalls = requests.length;
   const version = inspect((db) =>
     db.prepare("SELECT value FROM settings WHERE key='db_version'").pluck().get(),
@@ -221,7 +253,12 @@ it('keeps old MCP processes as readers through enable and disable without policy
   for (let i = 0; i < 3; i++) {
     await delay(6000);
     assert.equal(policy(), filteredPolicy);
-    assert.ok(!content()?.includes('hiddenneedle'));
+    assert.ok(hasProjection('Edited planetary text.\n'));
+    assert.equal(hiddenMatches(), 0);
+    const result = await searchFrom(old);
+    assert.match(result, /Edited/);
+    assert.doesNotMatch(result, /hiddenneedle/);
+    assert.doesNotMatch(old.stderr(), /hiddenneedle/);
     const read = await old.call('tools/call', { name: 'read', arguments: { paths: 'café.md' } });
     assert.match(JSON.stringify(read), /hiddenneedle/);
     assert.match(
@@ -238,16 +275,21 @@ it('keeps old MCP processes as readers through enable and disable without policy
   assert.equal((old.stderr().match(/Content policy changed/g) ?? []).length, 1);
 
   const firstIdentity = await mcp();
-  await waitUntil(() => policy() === 'none' && content()?.includes('hiddenneedle') === true);
+  await waitUntil(
+    () => policy() === 'none' && hasProjection('Edited planetary text.\n%%hiddenneedle%%'),
+  );
+  assert.equal(hiddenMatches(), 1);
+  assert.match(await searchFrom(filtered), /hiddenneedle/);
   await stop(firstIdentity);
   await waitUntil(() => filtered.stderr().includes('Content policy changed'));
   const identity = await mcp();
   writeFileSync(source, 'Final planetary text.\n%%hiddenneedle%%');
-  await waitUntil(() => content()?.includes('Final') === true);
+  await waitUntil(() => hasProjection('Final planetary text.\n%%hiddenneedle%%'));
   const calls = requests.length;
   await delay(18000);
   assert.equal(policy(), 'none');
-  assert.match(content()!, /hiddenneedle/);
+  assert.ok(hasProjection('Final planetary text.\n%%hiddenneedle%%'));
+  assert.equal(hiddenMatches(), 1);
   assert.equal(requests.length, calls);
   assert.match(
     JSON.stringify(await identity.call('tools/call', { name: 'status', arguments: {} })),
@@ -279,9 +321,9 @@ it('keeps a timed-out source idle, indexes its untouched sibling and recovers af
   await waitUntil(
     () =>
       failures().some((failure) => failure.path === 'a-bad.md') &&
-      content('b-good.md') === 'Queued valid sibling is searchable.',
+      hasProjection('Queued valid sibling is searchable.', 'b-good.md'),
   );
-  assert.equal(content('a-bad.md'), 'Original bad-file snapshot.');
+  assert.ok(hasProjection('Original bad-file snapshot.', 'a-bad.md'));
   const failed = failures();
   assert.deepEqual(
     failed.map(({ path }) => path),
@@ -294,7 +336,8 @@ it('keeps a timed-out source idle, indexes its untouched sibling and recovers af
   assert.equal((server.stderr().match(/Content filtering timed out/g) ?? []).length, 1);
   writeFileSync(bad, 'Edited healthy source is searchable.');
   await waitUntil(
-    () => content('a-bad.md') === 'Edited healthy source is searchable.' && failures().length === 0,
+    () =>
+      hasProjection('Edited healthy source is searchable.', 'a-bad.md') && failures().length === 0,
   );
   assert.equal(
     inspect((db) => db.prepare('PRAGMA integrity_check').pluck().get()),
@@ -316,7 +359,8 @@ it('preserves the active snapshot after owner death mid-policy preparation and r
   held.forEach((reply) => reply());
   held = [];
   await runCli(['reindex'], rule);
-  assert.ok(!content()?.includes('hiddenneedle'));
+  assert.ok(hasProjection('Visible planetary text.\n'));
+  assert.equal(hiddenMatches(), 0);
   assert.equal(
     inspect((db) => db.prepare('PRAGMA integrity_check').pluck().get()),
     'ok',
