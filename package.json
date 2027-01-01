@@ -100,27 +100,27 @@
     "@huggingface/transformers": "^4.4.0"
   },
   "devDependencies": {
-    "@colbymchenry/codegraph": "1.6.2",
-    "@commitlint/cli": "21.2.4",
-    "@commitlint/config-conventional": "21.2.4",
+    "@colbymchenry/codegraph": "1.6.7",
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
     "@eslint/js": "10.0.1",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
-    "@vitest/coverage-v8": "^4.1.11",
-    "dependency-cruiser": "18.7.0",
-    "eslint": "10.13.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "dependency-cruiser": "18.9.1",
+    "eslint": "10.17.0",
     "eslint-plugin-sonarjs": "^4.2.3",
-    "fast-check": "4.10.2",
+    "fast-check": "5.0.1",
     "husky": "^9.1.7",
     "knip": "^6.59.0",
-    "lint-staged": "^16.4.0",
+    "lint-staged": "^17.7.1",
     "prettier": "^3.10.3",
     "prettier-plugin-organize-imports": "^4.3.0",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "^6.0.3",
-    "typescript-eslint": "8.72.0",
-    "vitest": "^4.1.11"
+    "typescript-eslint": "8.79.0",
+    "vitest": "^5.1.2"
   },
   "lint-staged": {
     "*.{json,md,yml,yaml}": [
