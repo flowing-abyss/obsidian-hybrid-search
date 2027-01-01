@@ -252,7 +252,7 @@ function rebuildFrontmatterLookup(db: DB): void {
 }
 
 // Advance this revision for schema changes, independently of ownership table setup.
-const INDEX_SCHEMA_VERSION = '1';
+const INDEX_SCHEMA_VERSION = '2';
 
 function runMigrations(db: DB): void {
   // Base schema — no FTS tables here; they are managed by the versioned migration below
@@ -565,7 +565,79 @@ export class IndexStorageError extends Error {
   }
 }
 
-export function openDb(): DB {
+// Check the index format before even switching the journal mode or creating ownership.
+function indexSchema(db: DB, rebuild: boolean): 'legacy' | 'initialize' | 'current' {
+  const hasTable = (name: string) =>
+    db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?").get(name);
+  const setting = hasTable('settings')
+    ? db.prepare('SELECT value FROM main.settings WHERE key=?').pluck()
+    : undefined;
+  const version = setting?.get('index_schema_version');
+  if (version === INDEX_SCHEMA_VERSION)
+    return setting?.get('index_ownership_schema') === '1' ? 'current' : 'initialize';
+  if (version === undefined && !hasTable('notes')) return 'initialize';
+  if (version !== undefined && version !== '1')
+    throw new Error(
+      'Unsupported index schema version. Use a compatible release of Obsidian Hybrid Search.',
+    );
+  if (!rebuild)
+    throw new Error(
+      'This index uses an older schema. Run ohs reindex --force to rebuild it from the vault.',
+    );
+  return 'legacy';
+}
+
+function ensureIndexControls(db: DB): void {
+  // Very old indexes lack these tables. Preparation needs them for settings,
+  // scan failures and recovery before it can safely replace any derived data.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS index_repair_notes(path TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS index_failures (
+      path TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+      code TEXT, message TEXT NOT NULL, attempts INTEGER NOT NULL,
+      last_failed_at TEXT NOT NULL, PRIMARY KEY(path, operation)
+    );
+  `);
+}
+
+function initializeIndex(db: DB): void {
+  runMigrations(db);
+  ensureIndexControls(db);
+  db.prepare(
+    "INSERT OR REPLACE INTO settings(key,value) VALUES('index_ownership_schema','1')",
+  ).run();
+  db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('index_schema_version',?)").run(
+    INDEX_SCHEMA_VERSION,
+  );
+}
+
+function replaceLegacySchema(db: DB): void {
+  // The writer's prepared rows have the same names in temp. Drop only the
+  // legacy main tables, keeping the lease, settings, and activity history.
+  db.exec(`
+    DROP TABLE IF EXISTS main.index_rebuild_chunks;
+    DROP TABLE IF EXISTS main.index_rebuild_notes;
+    DROP TABLE IF EXISTS main.index_rebuild;
+    DROP TABLE IF EXISTS main.notes_fts_bm25;
+    DROP TABLE IF EXISTS main.notes_fts_fuzzy;
+    DROP TABLE IF EXISTS main.vec_chunks;
+    DROP TABLE IF EXISTS main.links;
+    DROP TABLE IF EXISTS main.markdown_links;
+    DROP TABLE IF EXISTS main.note_urls;
+    DROP TABLE IF EXISTS main.note_aliases;
+    DROP TABLE IF EXISTS main.note_tags;
+    DROP TABLE IF EXISTS main.note_frontmatter_fields;
+    DROP TABLE IF EXISTS main.chunks;
+    DROP TABLE IF EXISTS main.notes;
+    DELETE FROM main.settings WHERE key='fts_schema_version';
+  `);
+  initializeIndex(db);
+}
+
+const legacyRebuilds = new WeakSet<DB>();
+
+export function openDb({ rebuild = false }: { rebuild?: boolean } = {}): DB {
   closeDb();
   const db = withSqliteNativeBinding(
     (options) => new Database(config.dbPath, { timeout: 250, ...options }),
@@ -573,39 +645,22 @@ export function openDb(): DB {
   try {
     sqliteVec.load(db);
     installProjectionInput(db);
+    const schema = indexSchema(db, rebuild);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     _db = db;
     _ownership = createIndexOwnership(db);
-    const settingsExist = db.prepare("SELECT 1 FROM sqlite_master WHERE name='settings'").get();
-    const revision = settingsExist
-      ? (db.prepare("SELECT value FROM settings WHERE key='index_ownership_schema'").get() as
-          { value: string } | undefined)
-      : undefined;
-    const schemaRevision = settingsExist
-      ? (db.prepare("SELECT value FROM settings WHERE key='index_schema_version'").get() as
-          { value: string } | undefined)
-      : undefined;
-    if (revision?.value !== '1' || schemaRevision?.value !== INDEX_SCHEMA_VERSION) {
+    if (schema !== 'current') {
       const lease = _ownership.claim(randomUUID(), 'bootstrap');
       if (!lease) throw new IndexInitializationBusyError();
       try {
         _ownership.write(lease, () => {
-          runMigrations(db);
-          db.exec(`
-            CREATE TABLE IF NOT EXISTS index_repair_notes(path TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS index_failures (
-              path TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
-              code TEXT, message TEXT NOT NULL, attempts INTEGER NOT NULL,
-              last_failed_at TEXT NOT NULL, PRIMARY KEY(path, operation)
-            );
-          `);
-          db.prepare(
-            "INSERT OR REPLACE INTO settings(key,value) VALUES('index_ownership_schema','1')",
-          ).run();
-          db.prepare(
-            "INSERT OR REPLACE INTO settings(key,value) VALUES('index_schema_version',?)",
-          ).run(INDEX_SCHEMA_VERSION);
+          // A competing bootstrap may have finished while we acquired ownership.
+          const current = indexSchema(db, rebuild);
+          if (current === 'legacy') {
+            ensureIndexControls(db);
+            legacyRebuilds.add(db);
+          } else if (current === 'initialize') initializeIndex(db);
         });
       } finally {
         _ownership.release(lease);
@@ -1943,6 +1998,7 @@ export function replaceActiveIndex(
 ): void {
   withIndexMutation(lease, () => {
     const db = getDb();
+    if (indexSchema(db, legacyRebuilds.has(db)) === 'legacy') replaceLegacySchema(db);
     const version = getDbVersion();
     db.exec(
       'DELETE FROM links; DELETE FROM markdown_links; DELETE FROM note_urls; DELETE FROM note_aliases; DELETE FROM note_tags; DELETE FROM note_frontmatter_fields;',

@@ -218,8 +218,8 @@ interface ServeOpts {
 }
 
 const cliIndexer = createIndexService();
-async function init(): Promise<void> {
-  await openIndexDatabase();
+async function init(rebuild = false): Promise<void> {
+  await openIndexDatabase({ rebuild });
   applyDbConfigDefaults();
   const modelName = currentModelName();
   const stored = getStoredModel();
@@ -621,7 +621,7 @@ program
         await reindexFailedNotes();
         return;
       }
-      await init();
+      await init(opts.force === true && filePath === undefined);
       const result = await cliIndexer.reindex({ path: filePath, force: opts.force });
       if (filePath) console.log(JSON.stringify(result, null, 2));
       if (result.errors.length > 0) process.exitCode = 1;

@@ -50,10 +50,10 @@ import {
 } from './indexer.js';
 import { rebuildIndex } from './rebuild.js';
 
-export async function openIndexDatabase(): Promise<void> {
+export async function openIndexDatabase(options?: { rebuild?: boolean }): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
-      openDb();
+      openDb(options);
       return;
     } catch (error) {
       const busy =
