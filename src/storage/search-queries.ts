@@ -1,6 +1,7 @@
 import type { FilterPredicate } from '../contracts/filter-predicate.js';
 import { assertEmbeddingModelCompatible, getDb } from './db.js';
 import { documentText, fragmentText, type FragmentRow } from './document-text.js';
+import { prepareRead } from './read-statement.js';
 import { renderMatch } from './snippets.js';
 
 export interface PageMatch {
@@ -21,12 +22,7 @@ type FtsRow = {
  * The `AND <predicate>` fragment and the params to splice, or empty strings/arrays when
  * no filter is active.
  *
- * An inactive filter MUST contribute a byte-identical SQL string. Not for statement
- * reuse — better-sqlite3 has no SQL-text statement cache, every db.prepare() compiles
- * afresh — but because identical text is what keeps the unfiltered path's query plan and
- * its output stable, which is the property the frozen output capture pins. An
- * unconditional `AND 1` would hand SQLite a different statement to plan on every
- * unfiltered query in the codebase for no gain.
+ * Omit inactive filters to preserve the unfiltered query plan.
  */
 function filterFragment(predicate: FilterPredicate | undefined): {
   clause: string;
@@ -46,12 +42,15 @@ export function prepareBm25Rows(
   const db = getDb();
   const numTokens = Math.max(10, Math.ceil(snippetLength / 4));
   const filter = filterFragment(predicate);
-  const stmt = db.prepare<Array<string | number>, FtsRow>(`
+  const stmt = prepareRead<FtsRow>(
+    db,
+    `
     SELECT n.path,n.title,n.tags,n.aliases,EXISTS(SELECT 1 FROM chunks c WHERE c.note_id=n.id AND c.page IS NOT NULL) AS paged,bm25(notes_fts_bm25,10.0,5.0,1.0) AS rank
     FROM notes_fts_bm25 JOIN notes n ON n.id=notes_fts_bm25.rowid
     WHERE notes_fts_bm25 MATCH ?${filter.clause}
     ORDER BY rank LIMIT ?
-  `);
+  `,
+  );
   return (ftsQuery: string) =>
     stmt.all(ftsQuery, ...filter.params, limit).map((row) => ({
       ...row,
@@ -159,13 +158,12 @@ export function readSnippetChunk(path: string, key: string) {
   const { text } = documentText(db, path);
   const pos = text?.indexOf(key) ?? -1;
   if (pos < 0 || !text) return;
-  const rows = db
-    .prepare(
-      `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.chunk_index,c.char_start,c.char_end
+  const rows = prepareRead(
+    db,
+    `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.chunk_index,c.char_start,c.char_end
  FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path=? AND c.end>=?
  ORDER BY c.chunk_index`,
-    )
-    .iterate(path, pos + key.length) as Iterable<ChunkRow>;
+  ).iterate(path, pos + key.length) as Iterable<ChunkRow>;
   let found;
   for (const row of rows) {
     if (!text.slice(row.start, row.end).includes(key)) continue;
@@ -264,9 +262,9 @@ export function createVectorReader(
       const batch = queries.slice(offset, offset + batchSize);
       const values = batch.map((_, i) => `(${i}, ?)`).join(',');
       type Candidate = VectorHit & { i: number; hits: number; cutoff: number };
-      const rows = db
-        .prepare(
-          `
+      const rows = prepareRead(
+        db,
+        `
         WITH input(i, q) AS (VALUES ${values}),
         ranked AS (
           SELECT input.i, vc.chunk_id, vc.distance, c.note_id, c.chunk_index,
@@ -281,8 +279,7 @@ export function createVectorReader(
         )
         SELECT * FROM docs WHERE position <= ? ORDER BY i, position
       `,
-        )
-        .all(...batch, k, ...extraParams, limit) as Candidate[];
+      ).all(...batch, k, ...extraParams, limit) as Candidate[];
       const pools = batch.map((): Candidate[] => []);
       for (const row of rows) pools[row.i]!.push(row);
       for (const [i, pool] of pools.entries()) {
@@ -306,11 +303,14 @@ export function createVectorReader(
       }
     }
 
-    const metadata = db.prepare(`
+    const metadata = prepareRead(
+      db,
+      `
       SELECT c.start, c.end, c.heading_ranges, c.heading_path, c.char_start, c.char_end,
              n.path, n.title, n.tags, n.aliases
       FROM chunks c JOIN notes n ON n.id = c.note_id WHERE c.id = ?
-    `);
+    `,
+    );
     return [...winners.values()]
       .sort((a, b) => a.distance - b.distance)
       .slice(0, limit)

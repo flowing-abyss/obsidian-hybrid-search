@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import type { SourcePart } from '../content/content-ignore.js';
 import { config } from '../runtime/config.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
+import { prepareRead } from './read-statement.js';
 
 type DB = Database.Database;
 export function digest(text: string): string {
@@ -104,23 +105,15 @@ function verifiedText(reads: Reads, path: string, row: Snapshot) {
   if (current === null || digest(current) !== row.hash) return null;
   return restore(current.slice(row.body_start), row.parts);
 }
-const snapshots = new WeakMap<DB, Database.Statement<[string], Snapshot>>();
-function snapshot(db: DB, path: string) {
-  let read = snapshots.get(db);
-  if (!read) {
-    read = db.prepare<[string], Snapshot>(
-      'SELECT hash,content_hash,body_start,parts,excerpt FROM notes WHERE path=?',
-    );
-    snapshots.set(db, read);
-  }
-  return read.get(path);
-}
 export function documentText(db: DB, path: string): Projection {
   const reads = scope.getStore();
   if (!reads) return withDocumentReads(() => documentText(db, path));
   const prior = reads.cache.get(path);
   if (prior) return prior;
-  const row = snapshot(db, path);
+  const row = prepareRead<Snapshot>(
+    db,
+    'SELECT hash,content_hash,body_start,parts,excerpt FROM notes WHERE path=?',
+  ).get(path);
   if (!row) return { text: null, excerpt: '', hash: '' };
   let text: string | null = null;
   try {

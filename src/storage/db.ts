@@ -20,6 +20,7 @@ import {
   type FragmentRow,
 } from './document-text.js';
 import { bumpIndexVersion } from './index-state.js';
+import { prepareRead } from './read-statement.js';
 import { closeRenderer } from './snippets.js';
 
 import {
@@ -1299,7 +1300,7 @@ export function deleteNote(lease: IndexLease, notePath: string, keepLinks = fals
  */
 export function getDbVersion(): number {
   const db = getDb();
-  const row = db.prepare("SELECT value FROM settings WHERE key = 'db_version'").get() as
+  const row = prepareRead(db, "SELECT value FROM settings WHERE key = 'db_version'").get() as
     { value: string } | undefined;
   return row ? parseInt(row.value) : 0;
 }
@@ -1708,7 +1709,7 @@ export function getStats(): {
     )?.value ?? null;
   const embeddingModel =
     (
-      db.prepare("SELECT value FROM settings WHERE key = 'embedding_model'").get() as
+      prepareRead(db, "SELECT value FROM settings WHERE key = 'embedding_model'").get() as
         { value: string } | undefined
     )?.value ?? null;
   const storedDim = (
@@ -1912,7 +1913,7 @@ export function updateLastIndexed(lease: IndexLease): void {
 /** Return recorded index provenance without adopting the current configuration. */
 export function getStoredModel(): string | null {
   const db = getDb();
-  const row = db.prepare("SELECT value FROM settings WHERE key = 'embedding_model'").get() as
+  const row = prepareRead(db, "SELECT value FROM settings WHERE key = 'embedding_model'").get() as
     { value: string } | undefined;
   return row?.value ?? null;
 }
