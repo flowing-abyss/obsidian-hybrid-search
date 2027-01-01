@@ -256,3 +256,16 @@ it('rejects a linked file or ancestor before extraction', async () => {
     rmSync(outside, { recursive: true, force: true });
   }
 });
+
+it('keeps YAML parser excerpts out of errors and durable failures', async () => {
+  writeFileSync(file, '---\ntitle: [bad\n%%PRIVATE%%\n');
+  await storage.withTestIndexRun(async (run) => {
+    const result = await indexFile({ ...run, contentFilter: filter }, file, 512);
+    assert.ok(typeof result === 'object');
+    assert.doesNotMatch(result.error, /PRIVATE/);
+    assert.match(result.error, /frontmatter/i);
+    const failures = storage.getIndexFailures();
+    assert.equal(failures.length, 1);
+    assert.doesNotMatch(JSON.stringify(failures), /PRIVATE/);
+  });
+});

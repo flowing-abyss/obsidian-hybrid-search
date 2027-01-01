@@ -24,6 +24,7 @@ import {
   getStoredEmbeddingDim,
   getStoredModel,
 } from '../storage/db.js';
+import { statNoteSource } from '../vault/note-source.js';
 import { discoverConfig } from '../vault/vault-config.js';
 import {
   formatSnippetForTable,
@@ -681,6 +682,7 @@ function readRaw(paths: string[]): void {
       process.exitCode = 1;
       continue;
     }
+    statNoteSource(config.vaultPath, fullPath);
     const raw = readFileSync(fullPath, 'utf-8');
     process.stdout.write(raw);
     if (!raw.endsWith('\n')) process.stdout.write('\n');

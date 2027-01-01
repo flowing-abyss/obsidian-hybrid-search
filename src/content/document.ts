@@ -4,7 +4,7 @@ import { extractMarkdownReferences } from './markdown-references.js';
 import { extractMarkdownNote, extractNoteTags, parseWikilinks } from './note-extractor.js';
 
 /** Offsets address the searchable projection. Only the extractor assigns source coordinates. */
-export interface DocumentSegment {
+interface DocumentSegment {
   start: number;
   end: number;
   headings?: string[];
@@ -38,7 +38,13 @@ export async function markdownDocument(
   budget: number,
   project?: (body: string) => Promise<ContentProjection>,
 ): Promise<ExtractedDocument> {
-  const parsed = extractMarkdownNote(raw, fallbackTitle);
+  let parsed;
+  try {
+    parsed = extractMarkdownNote(raw, fallbackTitle);
+  } catch {
+    // YAML errors may quote body lines before the content filter has run.
+    throw new Error('Invalid Markdown frontmatter. Check the YAML syntax and closing delimiter.');
+  }
   const { content, frontmatter, frontmatterRaw, title, aliases } = parsed;
   const projection = project ? await project(content) : { text: content, segments: null };
   const { text } = projection;
