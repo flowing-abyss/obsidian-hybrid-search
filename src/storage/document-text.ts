@@ -80,6 +80,18 @@ function restore(body: string, parts: string | null): string {
     .join('');
 }
 
+const MAX_CACHED_UNITS = 1024 * 1024;
+
+// Once every consumer of this result has run, only a possible opening
+// preview remains. Keep its fingerprint for cache invalidation.
+export function takeLargeDocument(path: string) {
+  const reads = scope.getStore();
+  const value = reads?.cache.get(path);
+  if (!reads || !value?.text || value.text.length <= MAX_CACHED_UNITS) return;
+  reads.cache.delete(path);
+  return value.text;
+}
+
 // Coalesce a short burst of requests (e.g. search-as-you-type). No raw
 // files, failed reads or custom sources survive their request. Drop the whole
 // batch on the timer even when the process stays idle.
@@ -95,7 +107,7 @@ export function clearReadBurst() {
 function remember(key: string, text: string, projected: boolean) {
   // Stop admitting entries at capacity. Flushing here would evict every
   // hot result on every keystroke for a working set just over the budget.
-  if (text.length > 1024 * 1024 || burst.size >= 32 || units + text.length > 6 * 1024 * 1024)
+  if (text.length > MAX_CACHED_UNITS || burst.size >= 32 || units + text.length > 6 * 1024 * 1024)
     return;
   // A timer inherits AsyncLocalStorage, including the entire request cache.
   expiry ??= scope.run(undefined, () => setTimeout(clearReadBurst, 2000).unref());

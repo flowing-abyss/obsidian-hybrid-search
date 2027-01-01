@@ -588,3 +588,58 @@ it.each([false, true])(
     assert.ok(!JSON.stringify(hit).includes('private'));
   },
 );
+
+it('releases large source projections after rendering without rereading them for short previews', async () => {
+  const { AsyncLocalStorage } = await import('node:async_hooks');
+  const fs = (await import('node:fs')).default;
+  const opening = 'First line of the long book. ' + 'x'.repeat(500);
+  const last = 'targetword in a short last section.';
+  const text = opening + '\n' + ' '.repeat(1024 * 1024) + '\n' + last;
+  const paths = ['long1.md', 'long2.md'];
+  for (const name of paths) {
+    storage.upsertSearchNote({
+      path: name,
+      title: name,
+      hash: '',
+      mtime: 1,
+      tags: [],
+      content: text,
+      chunks: [
+        {
+          text: last,
+          embedding: new Float32Array([1, 0, 0, 0]),
+          charStart: text.length - last.length,
+          charEnd: text.length,
+        },
+      ],
+    });
+  }
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  const reads = vi.spyOn(fs, 'readFileSync');
+  const scopes = vi.spyOn(AsyncLocalStorage.prototype, 'run');
+  try {
+    const rows = await search('targetword', {
+      mode: 'semantic',
+      limit: 2,
+      snippetLength: 400,
+      anchors: true,
+    });
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(row.snippet, opening.slice(0, 400));
+      assert.equal(row.previewAnchors?.[0]?.charStart, text.length - last.length);
+    }
+    assert.equal(reads.mock.calls.filter(([file]) => String(file).endsWith('.md')).length, 2);
+    const requests = scopes.mock.calls.map(
+      ([store]) =>
+        store as { cache?: Map<string, unknown>; dependencies?: Map<string, string> } | undefined,
+    );
+    const request = requests.find((s) => s?.dependencies?.has('long1.md'));
+    assert.equal(request?.dependencies?.size, 2);
+    assert.equal(request?.cache?.size, 0);
+  } finally {
+    scopes.mockRestore();
+    reads.mockRestore();
+    query.mockRestore();
+  }
+});

@@ -37,7 +37,11 @@ import {
   hasVecTable,
   resolveNotePath,
 } from '../storage/db.js';
-import { readDependencies, withDocumentReads } from '../storage/document-text.js';
+import {
+  readDependencies,
+  takeLargeDocument,
+  withDocumentReads,
+} from '../storage/document-text.js';
 import { getIndexVersion } from '../storage/index-state.js';
 import {
   assertSearchStorageReady,
@@ -358,7 +362,9 @@ export function searchBm25(
         },
       };
     });
-    if (!defer) loadMatches(results);
+    if (!defer) {
+      for (const result of results) loadMatch(result);
+    }
     return results;
   } catch {
     return [];
@@ -367,22 +373,20 @@ export function searchBm25(
 
 // Ranking uses identities and scores only. Resolve source versions at the last
 // point before a renderer or a reranker actually consumes the candidate text.
-function loadMatches(results: RawResult[], reranking = false) {
-  for (const result of results) {
-    // Across reformulations, display the last semantic match. The model
-    // consumes the first contributing result's chunk, or the usual first
-    // chunk fallback if that result was lexical only.
-    if (result.previewVector) {
-      if (reranking) result.loadVector?.(result);
-      const firstText = result.chunkText;
-      result.previewVector.load(result);
-      result.chunkText = firstText;
-    } else result.loadVector?.(result);
-    result.loadLexical?.(result);
-    delete result.previewVector;
-    delete result.loadVector;
-    delete result.loadLexical;
-  }
+function loadMatch(result: RawResult, reranking = false) {
+  // Across reformulations, display the last semantic match. The model
+  // consumes the first contributing result's chunk, or the usual first
+  // chunk fallback if that result was lexical only.
+  if (result.previewVector) {
+    if (reranking) result.loadVector?.(result);
+    const firstText = result.chunkText;
+    result.previewVector.load(result);
+    result.chunkText = firstText;
+  } else result.loadVector?.(result);
+  result.loadLexical?.(result);
+  delete result.previewVector;
+  delete result.loadVector;
+  delete result.loadLexical;
 }
 
 function buildTrigramOrQuery(text: string): string {
@@ -684,6 +688,12 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
 // ─── Graph traversal ─────────────────────────────────────
 
 /** Get the first maxChars characters of a note's content as a fallback snippet. */
+function openingSnippet(content: string, title: string, maxChars: number) {
+  return (
+    capSnippet(content, maxChars, undefined).trim() || capSnippet(title, maxChars, undefined).trim()
+  );
+}
+
 function getSnippetFallbacks(notePaths: string[], maxChars: number): Map<string, string> {
   if (notePaths.length === 0 || maxChars <= 0) return new Map();
 
@@ -691,13 +701,7 @@ function getSnippetFallbacks(notePaths: string[], maxChars: number): Map<string,
   const uniquePaths = Array.from(new Set(notePaths));
   const rows = readSnippetContents(uniquePaths, maxChars);
 
-  return new Map(
-    rows.map((row) => {
-      const contentSnippet = row.content ? capSnippet(row.content, maxChars, undefined).trim() : '';
-      const titleSnippet = row.title ? capSnippet(row.title, maxChars, undefined).trim() : '';
-      return [row.path, contentSnippet || titleSnippet];
-    }),
-  );
+  return new Map(rows.map((row) => [row.path, openingSnippet(row.content, row.title, maxChars)]));
 }
 
 function getContextAroundMatch(
@@ -1298,29 +1302,36 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     let filteredResults = applyThreshold(results, threshold);
     if (!noLimit) filteredResults = filteredResults.slice(0, limit);
 
-    loadMatches(filteredResults);
-    const paths = filteredResults.map((r) => r.path);
-    const { links, backlinks } = getLinksForPaths(paths);
-    const markdown = getMarkdownLinksForPaths(paths);
-    const urls = getUrlsForPaths(paths);
-    const fallbackSnippets = getSnippetFallbacks(
-      paths.filter((path, index) => {
-        const raw = filteredResults[index];
-        return (
-          raw &&
-          raw.snippet.length < snippetLength &&
-          (!raw.hit || raw.hit.offset + raw.hit.end - raw.hit.start <= snippetLength)
-        );
-      }),
-      snippetLength,
-    );
-
-    const final = filteredResults.map((r, i) => {
-      for (const anchor of [r.semanticAnchor, r.bm25Anchor]) {
+    const missing: string[] = [];
+    for (const raw of filteredResults) {
+      loadMatch(raw);
+      for (const anchor of [raw.semanticAnchor, raw.bm25Anchor]) {
         if (!anchor) continue;
         anchor.matchText = detached(anchor.matchText);
         if (anchor.headingPath) anchor.headingPath = detached(anchor.headingPath);
       }
+      const needsOpening =
+        raw.snippet.length < snippetLength &&
+        (!raw.hit || raw.hit.offset + raw.hit.end - raw.hit.start <= snippetLength);
+      const large = takeLargeDocument(raw.path);
+      if (large !== undefined) {
+        // Preserve the usual opening fallback without a second file read.
+        // V8 can otherwise retain the whole source through a tiny substring.
+        if (needsOpening) {
+          const opening = openingSnippet(large, raw.title, snippetLength);
+          if (opening.length > raw.snippet.length) raw.snippet = opening;
+        }
+        delete raw.chunkText;
+        raw.snippet = detached(capSnippet(raw.snippet, snippetLength, raw.hit));
+      } else if (needsOpening) missing.push(raw.path);
+    }
+    const paths = filteredResults.map((r) => r.path);
+    const { links, backlinks } = getLinksForPaths(paths);
+    const markdown = getMarkdownLinksForPaths(paths);
+    const urls = getUrlsForPaths(paths);
+    const fallbackSnippets = getSnippetFallbacks(missing, snippetLength);
+
+    const final = filteredResults.map((r, i) => {
       const sr = toSearchResult(r);
       if (!sr.snippet || sr.snippet.length < snippetLength) {
         const fallback = fallbackSnippets.get(sr.path) ?? '';
@@ -1403,7 +1414,7 @@ async function applyRerank(
   if (results.length <= 1) return results;
   try {
     const candidates = results.slice(0, candidateLimit);
-    loadMatches(candidates, true);
+    for (const candidate of candidates) loadMatch(candidate, true);
     fetchMissingChunkTexts(candidates); // sync — better-sqlite3 has no async API
     const rerankScores = await reranker.scoreAll(
       query,
