@@ -91,13 +91,15 @@ export function clearReadBurst() {
   burst.clear();
   units = 0;
 }
-function remember(key: string, text: string) {
+function remember(key: string, text: string, projected: boolean) {
   // Stop admitting entries at capacity. Flushing here would evict every
   // hot result on every keystroke for a working set just over the budget.
   if (text.length > 1024 * 1024 || burst.size >= 32 || units + text.length > 6 * 1024 * 1024)
     return;
   expiry ??= setTimeout(clearReadBurst, 2000).unref();
-  burst.set(key, text);
+  // A slice excluding frontmatter or hidden ranges can otherwise retain
+  // its entire unfiltered backing string outside this request.
+  burst.set(key, projected ? Buffer.from(text, 'utf16le').toString('utf16le') : text);
   units += text.length;
 }
 
@@ -132,7 +134,7 @@ export function documentText(db: DB, path: string): Projection {
     text = key ? (burst.get(key) ?? null) : null;
     if (text === null) {
       text = verifiedText(reads, path, row);
-      if (key && text !== null) remember(key, text);
+      if (key && text !== null) remember(key, text, !!row.body_start || !!row.parts);
     }
     reads.dependencies.set(path, text === null ? '' : fingerprint);
   } catch {

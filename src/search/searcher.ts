@@ -1033,9 +1033,19 @@ function cachedResults(key: string) {
   }
   return item.results;
 }
+// V8 slices and concatenations can pin the complete verified file long
+// after the read burst expires. Copy just the strings kept in the result LRU.
+function detached(value: string) {
+  return Buffer.from(value, 'utf16le').toString('utf16le');
+}
+
 function cacheResults(key: string, results: SearchResult[]) {
   const sources = readDependencies();
-  if (sources) searchCache.set(key, { results, sources });
+  if (!sources) return;
+  for (const result of results) {
+    if (result.snippet) result.snippet = detached(result.snippet);
+  }
+  searchCache.set(key, { results, sources });
 }
 
 /** Ceiling used when the caller asks for "no limit" (limit === 0). Mirrors the
@@ -1324,6 +1334,11 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     );
 
     const final = filteredResults.map((r, i) => {
+      for (const anchor of [r.semanticAnchor, r.bm25Anchor]) {
+        if (!anchor) continue;
+        anchor.matchText = detached(anchor.matchText);
+        if (anchor.headingPath) anchor.headingPath = detached(anchor.headingPath);
+      }
       const sr = toSearchResult(r);
       if (!sr.snippet || sr.snippet.length < snippetLength) {
         const fallback = fallbackSnippets.get(sr.path) ?? '';
