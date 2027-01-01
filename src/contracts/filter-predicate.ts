@@ -74,8 +74,7 @@ function tagClause(value: string, params: Array<string | number>): string {
  * `value_norm = value.toLowerCase()` with no normalization step, so a query that
  * NFD-normalized would look up a decomposed string against a precomposed column and
  * silently miss every value containing a composable character. The query side must
- * match the write side, whatever that side does. filterNotePathsByFrontmatter and
- * getMatchingNotesByFrontmatter both read it this way too.
+ * match the write side, whatever that side does. filterNotePathsByFrontmatter reads it this way too.
  *
  * (This is normalization-form mismatch, not an encoding issue — values that are
  * NFD-invariant, such as `🟦`, are unaffected either way. The decomposing fixture in
@@ -100,11 +99,19 @@ function frontmatterClause(value: string, params: Array<string | number>): strin
  * option: a bare LIKE treats `_` as a wildcard, so scope "my_notes" would match
  * "myXnotes" too.
  *
- * The trailing slash must be stripped: matchesScopeFilter treats "notes/" and "notes"
- * alike, and appending unconditionally yields the empty range "notes//".."notes/0".
+ * Ranked searches trim trailing slashes. In filter-only searches a trailing slash
+ * is literal (matchesScopeFilter), so "top.md/" must not match the file "top.md".
  */
-function scopeClause(value: string, params: Array<string | number>): string {
+function scopeClause(
+  value: string,
+  params: Array<string | number>,
+  mode: 'ranked' | 'filter-only',
+): string {
   const normalized = normalizeNotePath(value);
+  if (mode === 'filter-only' && normalized.endsWith('/')) {
+    params.push(normalized, normalized.slice(0, -1) + '0');
+    return '(n.path >= ? AND n.path < ?)';
+  }
   // Hand-rolled trailing-'/' trim: the equivalent /\/+$/ regex is super-linear.
   let end = normalized.length;
   while (end > 0 && normalized[end - 1] === '/') end--;
@@ -113,7 +120,10 @@ function scopeClause(value: string, params: Array<string | number>): string {
   return `(n.path = ? OR (n.path >= ? AND n.path < ?))`;
 }
 
-export function buildFilterPredicate(options: FilterOptions): FilterPredicate {
+export function buildFilterPredicate(
+  options: FilterOptions,
+  mode: 'ranked' | 'filter-only' = 'ranked',
+): FilterPredicate {
   const empty: FilterPredicate = { sql: '', params: [], isEmpty: true };
   if (
     !hasFilterValue(options.tag) &&
@@ -153,9 +163,9 @@ export function buildFilterPredicate(options: FilterOptions): FilterPredicate {
 
   const scope = partition(hasFilterValue(options.scope) ? asArray(options.scope) : []);
   if (scope.includes.length > 0) {
-    clauses.push(`(${scope.includes.map((s) => scopeClause(s, params)).join(' OR ')})`);
+    clauses.push(`(${scope.includes.map((s) => scopeClause(s, params, mode)).join(' OR ')})`);
   }
-  for (const s of scope.excludes) clauses.push(`NOT ${scopeClause(s, params)}`);
+  for (const s of scope.excludes) clauses.push(`NOT ${scopeClause(s, params, mode)}`);
 
   // Every supplied value was unparsable (e.g. frontmatter "-not-a-pair"), so nothing
   // constrains the query. Returning "()" here would be a SQL syntax error that the

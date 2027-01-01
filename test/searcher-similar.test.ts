@@ -170,8 +170,7 @@ describe('scope and frontmatter arms of the filter resolver', () => {
     //   - `middling` scores below the 21 distance-0 notes, so it cannot survive an
     //     unfiltered top-3 -> catches the filter-after-truncation defect.
     //   - it sorts last by title among the 25 frontmatter matches, and
-    //     getMatchingNotesByFrontmatter orders by title ASC, so any LIMIT other
-    //     than -1 drops it -> catches the `-1` regression the comment warns about.
+    //     truncating by title before ranking would drop it.
     for (let i = 0; i < 24; i++) {
       upsertNote({
         path: `fm/filler-${i}.md`,

@@ -431,16 +431,19 @@ export function readNoteIdentity(notePth: string) {
     { path: string; title: string; tags: string; aliases: string | null } | undefined;
 }
 
-export function listNoteIdentities(FETCH_ALL: number) {
-  const db = getDb();
-  return db
-    .prepare('SELECT path, title, tags, aliases FROM notes ORDER BY title ASC LIMIT ?')
-    .all(FETCH_ALL) as Array<{
+export function listNoteIdentities(predicate: FilterPredicate, limit: number) {
+  const where = predicate.isEmpty ? '' : ` WHERE ${predicate.sql}`;
+  // Make the previous rowid tie order explicit even when the scope index drives the scan.
+  return prepareRead<{
     path: string;
-    title: string;
-    tags: string;
+    title: string | null;
+    tags: string | null;
     aliases: string | null;
-  }>;
+  }>(
+    getDb(),
+    `SELECT n.path, n.title, n.tags, n.aliases FROM notes n${where}
+    ORDER BY n.title, n.id LIMIT ?`,
+  ).iterate(...predicate.params, limit === 0 ? -1 : limit);
 }
 
 /** Preserve acquisition failure before callers enter their query fallback blocks. */

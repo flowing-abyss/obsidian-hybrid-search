@@ -29,7 +29,6 @@ import {
   getDbVersion,
   getLinksForPaths,
   getMarkdownLinksForPaths,
-  getMatchingNotesByFrontmatter,
   getNoteByPath,
   getOutgoingLinksForPaths,
   getStoredModel,
@@ -199,22 +198,6 @@ export function matchesScopeFilter(notePath: string, scope: string | string[]): 
 
 function applyThreshold(results: RawResult[], threshold: number): RawResult[] {
   return results.filter((r) => r.score >= threshold);
-}
-
-function applyTagFilter(results: RawResult[], tag: string | string[]): RawResult[] {
-  const allowedPaths = filterNotePathsByTag(
-    results.map((result) => result.path),
-    tag,
-  );
-  return results.filter((result) => allowedPaths.has(result.path));
-}
-
-function applyFrontmatterFilter(results: RawResult[], frontmatter: string | string[]): RawResult[] {
-  const allowedPaths = filterNotePathsByFrontmatter(
-    results.map((result) => result.path),
-    frontmatter,
-  );
-  return results.filter((result) => allowedPaths.has(result.path));
 }
 
 function toSearchResult(r: RawResult): SearchResult {
@@ -1034,8 +1017,7 @@ function cacheResults(key: string, results: SearchResult[]) {
   searchCache.set(key, { results, sources });
 }
 
-/** Ceiling used when the caller asks for "no limit" (limit === 0). Mirrors the
- *  filter-only branch's FETCH_ALL so both paths cap the vault the same way. */
+/** Ranked searches still need a finite retrieval pool for limit === 0. */
 const UNLIMITED_RESULTS = 10000;
 
 function cacheKey(input: string, options: SearchOptions): string {
@@ -1143,75 +1125,40 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     return related;
   }
 
-  // Filter-only mode: no text query, but filters present (frontmatter, tag, scope)
-  // Return all matching notes sorted by title
-  const hasFrontmatterFilter = hasFilterValue(options.frontmatter);
-  const hasTagFilter = hasFilterValue(options.tag);
-  const hasScopeFilter = hasFilterValue(options.scope);
+  if (
+    !input &&
+    !isPathLookup &&
+    [options.frontmatter, options.tag, options.scope].some(hasFilterValue)
+  ) {
+    const predicate = buildFilterPredicate(options, 'filter-only');
+    // Keep literal commas distinct from separators between multiple filter values.
+    const key = JSON.stringify([
+      'catalog',
+      getDbVersion(),
+      getIndexVersion(),
+      limit,
+      predicate.sql,
+      predicate.params,
+    ]);
+    const cached = cachedResults(key);
+    if (cached) return cached;
 
-  if (!input && !isPathLookup && (hasFrontmatterFilter || hasTagFilter || hasScopeFilter)) {
-    const fmKey = cacheKey('', options);
-    const cachedFm = cachedResults(fmKey);
-    if (cachedFm) return cachedFm;
-
-    // Always fetch a large batch so filters can see the full vault, then slice to limit.
-    const FETCH_ALL = 10000;
-    let fmResults: RawResult[];
-
-    if (hasFrontmatterFilter) {
-      const matches = getMatchingNotesByFrontmatter(options.frontmatter!, FETCH_ALL);
-      fmResults = matches.map((m) => ({
-        path: m.path,
-        title: m.title ?? '',
-        tags: m.tags ?? '[]',
-        aliases: m.aliases,
+    const rows = listNoteIdentities(predicate, limit);
+    const results = Array.from(rows, (row, i) => {
+      const result = toSearchResult({
+        path: row.path,
+        title: row.title ?? '',
+        tags: row.tags ?? '[]',
+        aliases: row.aliases,
         snippet: '',
-        score: 1.0,
-        scores: { hybrid: 1.0 },
-      }));
-    } else {
-      assertSearchStorageReady();
-      const rows = listNoteIdentities(FETCH_ALL);
-      fmResults = rows.map((m) => ({
-        path: m.path,
-        title: m.title ?? '',
-        tags: m.tags ?? '[]',
-        aliases: m.aliases,
-        snippet: '',
-        score: 1.0,
-        scores: { hybrid: 1.0 },
-      }));
-    }
-
-    // Apply scope filter
-    if (hasScopeFilter) {
-      fmResults = fmResults.filter((r) => matchesScopeFilter(r.path, options.scope!));
-    }
-
-    // Apply tag filter
-    if (hasTagFilter) {
-      fmResults = applyTagFilter(fmResults, options.tag!);
-    }
-
-    // Apply frontmatter filter
-    if (hasFrontmatterFilter) {
-      fmResults = applyFrontmatterFilter(fmResults, options.frontmatter!);
-    }
-
-    // Apply limit (0 = no limit)
-    if (limit > 0) {
-      fmResults = fmResults.slice(0, limit);
-    }
-
-    const finalResults = fmResults.map((r, i) => {
-      const sr = toSearchResult(r);
-      sr.rank = i + 1;
-      return sr;
+        score: 1,
+        scores: { hybrid: 1 },
+      });
+      result.rank = i + 1;
+      return result;
     });
-
-    cacheResults(fmKey, finalResults);
-
-    return finalResults;
+    cacheResults(key, results);
+    return results;
   }
 
   // For path lookups, include mtime in cache key so stale entries auto-invalidate
@@ -1236,10 +1183,6 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
 
   let results: RawResult[];
 
-  // limit === 0 means "no limit" — the semantics the filter-only branch above
-  // already implements and the CLI/MCP flags document. Retrieval still needs a
-  // finite pool, so it borrows the same ceiling the filter-only branch uses; the
-  // final slice below is what is actually skipped.
   const retrievalLimit = noLimit ? UNLIMITED_RESULTS : limit;
 
   // Built ONCE and threaded into every retrieval arm, so the filter narrows the pool
