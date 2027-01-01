@@ -46,6 +46,87 @@ remain observable and preserve a valid prior index; incompatible embeddings must
 not be mixed or silently erase it. CLI output, IPC requests, and MCP schemas are
 public contracts. Route new options through every applicable transport.
 
+## Indexed documents
+
+`DocumentSource` pairs a stable path and a source version with an extractor.
+`markdownDocument` separates YAML, filters the body and supplies segments,
+headings and unresolved link targets. A segment addresses UTF-16 offsets in
+the searchable projection. Its location in the original can use disjoint
+ranges, a page or a region. Extraction failure rejects the operation. Only
+an explicit successful extraction can publish an empty document.
+
+`preparePublication` and `prepareDocument` own cancellation, token budgets,
+input preparation, provider retries and accepted leaf coordinates. Reuse
+requires a matching model, endpoint, dimension, source and projection, the
+same accepted fragments, and a digest over the ordered model inputs.
+`publishDocument` uses the ordinary lease and transaction. Full rebuilds
+stage the projection once per document in connection-local TEMP tables.
+They resolve the catalog without loading all projections into JS, check the
+file snapshots and replace the active set in one guarded transaction.
+
+### Storage lifetime
+
+| Data                                                | Consumer and limit                                                                                                                                                                  |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Path, title, aliases, tags, YAML and indexed fields | Identity, filtering, scoring and explicit reads. Limited to source metadata.                                                                                                        |
+| Link destinations and URLs                          | Graph traversal and repair. Keep actual edges and at most 8192 UTF-16 units of serialized unresolved targets per document. Re-extract larger catalogs from the verified projection. |
+| Heading breadcrumbs                                 | Section previews. Entries longer than 128 units use projection ranges.                                                                                                              |
+| Excerpt                                             | Fallback from the published projection, at most 300 units and half the body.                                                                                                        |
+| Terms, positions, vectors, digests and ranges       | Retrieval and provenance, proportional to tokens, accepted fragments and retained spans.                                                                                            |
+
+These rows belong to the published version until replacement or deletion.
+The index contains searchable words and metadata and must be protected as
+private data. Free SQLite pages and old backups can outlive a logical delete.
+A rebuild temporarily needs space for staging, the active DB and its WAL.
+
+The FTS5 triggers own document-level scoring and fuzzy-title maintenance.
+The writer supplies the projection to the insert/update trigger only during
+a synchronous write. Contentless deletion handles disappearance of the old
+source. A private in-memory FTS5 index reuses positions for at most 128
+entries within a 2 Mi-unit input budget. Its external-content view exposes a
+verified projection only while rendering a selected row. Closing the main
+connection closes this index.
+
+Search resolves the winning fragments after ranking or before reranking.
+It checks both the source and projected digests on file reads. Within a
+request, consumers share the same projection. To coalesce rapid successive
+queries, verified projections also live in process RAM for a two-second
+batch, bounded by 32 entries, 256 Ki units per file and 2 Mi units in total.
+Reuse checks the path, file identity, size, modification and change times,
+and both index digests. Nothing is written to a neighboring cache. Missing,
+unreadable or changed files retain the published rank and bounded fallback
+without a stale match anchor. Explicit reads still open the current original.
+
+The vector reader in `storage/search-queries.ts` prefilters eligible chunk IDs,
+batches source vectors, and groups by document. A saturated window that
+cannot certify enough distinct documents or break a boundary tie triggers
+an exact L2 scan over the eligible set. A narrow filter can still require
+many chunk IDs. The similarity scale and query/document prefixes are shared
+by all transports.
+
+### Schema transition and rollback
+
+Use the canonical `.obsidian-hybrid-search.db` beside its vault. Its directory
+wins over a stale saved path for discovery and explicit `--db`. An explicit
+vault environment variable still wins. Separately named locators retain
+their existing behavior. For a move, stop writers and copy a consistent
+SQLite backup with the matching files. Never copy a live DB without the WAL.
+
+Before upgrading, stop all clients and back up the index with SQLite's backup
+API or the shell's `.backup`. Normal opening rejects legacy data with an
+instruction to run `ohs reindex --force` from the vault. Only that full request
+can replace the old schema. Failure before commit leaves the old generation
+available to its original binary. Retry after correcting the source or
+provider and allowing any dead writer's lease to expire. To roll back after
+commit, stop clients, set aside the entire new database family and restore
+the backup with the old binary. Keep any later Markdown edits and reindex
+them with the restored version.
+
+An ordinary SQLite client can inspect metadata read-only. FTS MATCH needs
+FTS5 with contentless-delete support, and vector queries need sqlite-vec.
+Mutations depend on the application's functions, triggers and ownership.
+Use the OHS writer for all changes.
+
 ## Extensions and checks
 
 For images and PDFs, keep attachment discovery in `vault/`, extraction in
