@@ -1709,7 +1709,7 @@ export function getStats(): {
     )?.value ?? null;
   const embeddingModel =
     (
-      prepareRead(db, "SELECT value FROM settings WHERE key = 'embedding_model'").get() as
+      db.prepare("SELECT value FROM settings WHERE key = 'embedding_model'").get() as
         { value: string } | undefined
     )?.value ?? null;
   const storedDim = (
@@ -1913,7 +1913,7 @@ export function updateLastIndexed(lease: IndexLease): void {
 /** Return recorded index provenance without adopting the current configuration. */
 export function getStoredModel(): string | null {
   const db = getDb();
-  const row = prepareRead(db, "SELECT value FROM settings WHERE key = 'embedding_model'").get() as
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'embedding_model'").get() as
     { value: string } | undefined;
   return row?.value ?? null;
 }
