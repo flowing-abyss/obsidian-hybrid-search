@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, it, vi } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 
 // ─── Vault setup (must precede application module imports) ────────────────────
 
@@ -268,7 +269,10 @@ describe('createMcpServer — tool dispatch', () => {
           if (mode === 'force') {
             assert.equal(getStoredEmbeddingDim(), 8);
             assert.equal(getStoredModel(), 'model-B');
-            assert.equal(getNoteByPath('tool-test.md')?.content, 'Content for tool testing.');
+            assert.equal(
+              getNoteByPath('tool-test.md')?.content_hash,
+              digest('Content for tool testing.'),
+            );
           } else {
             assert.deepEqual(snapshot(), before);
             assert.equal(getStoredModel(), 'model-A');

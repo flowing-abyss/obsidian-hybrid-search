@@ -9,7 +9,7 @@ process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 vi.resetModules();
 
 const dbModule = await import('./helpers/owned-storage.js');
-const { closeDb, openDb, initVecTable, upsertNote, upsertLinks } = dbModule;
+const { closeDb, openDb, initVecTable, upsertSearchNote: upsertNote, upsertLinks } = dbModule;
 
 // Mock embedder before importing searcher so live bindings pick up the mock
 const embedder = await import('../src/inference/embedder.js');

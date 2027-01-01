@@ -4,10 +4,21 @@ import { statSync } from 'node:fs';
 import * as sqliteVec from 'sqlite-vec';
 import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
 import { CONTENT_POLICY_IDENTITY, type SourcePart } from '../content/content-ignore.js';
+import { markdownTargets, type DocumentTargets } from '../content/document.js';
 import { normalizeNotePath, normalizeTag } from '../content/text-normalization.js';
 import { config } from '../runtime/config.js';
 import { withSqliteNativeBinding } from '../runtime/sqlite-binding.js';
 import { getIgnoreSignature, isIgnored } from '../vault/ignore.js';
+import {
+  digest,
+  fragmentText,
+  installProjectionInput,
+  preview,
+  withDocumentReads,
+  withProjection,
+  type FragmentRow,
+} from './document-text.js';
+import { closeRenderer } from './snippets.js';
 
 import {
   createIndexOwnership,
@@ -22,7 +33,7 @@ import {
 
 type DB = InstanceType<typeof Database>;
 
-// Derived edges can be repaired from stored text without embedding any notes.
+// Derived edges can be repaired from unresolved targets without embedding any notes.
 export const WIKI_LINKS_KEY = 'links_v2';
 
 function invalidateWikiLinks(db: DB): void {
@@ -251,7 +262,11 @@ function runMigrations(db: DB): void {
       path    TEXT UNIQUE NOT NULL,
       title   TEXT,
       tags    TEXT,
-      content TEXT,
+      content_hash TEXT NOT NULL,
+      body_start INTEGER NOT NULL,
+      parts TEXT,
+      excerpt TEXT NOT NULL,
+      targets TEXT,
       mtime   REAL,
       hash    TEXT
     );
@@ -260,7 +275,11 @@ function runMigrations(db: DB): void {
       id               INTEGER PRIMARY KEY,
       note_id          INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
       chunk_index      INTEGER NOT NULL,
-      text             TEXT NOT NULL,
+      start INTEGER NOT NULL,
+      end INTEGER NOT NULL,
+      page INTEGER,
+      region TEXT,
+      heading_ranges TEXT,
       heading_path     TEXT,
       embedding_status TEXT NOT NULL DEFAULT 'ok'
     );
@@ -413,15 +432,16 @@ function runMigrations(db: DB): void {
     ).run();
   }
 
-  // FTS schema v3: unicode61 tokenchars '+#' so C++/C# are full tokens.
-  // Drop and recreate whenever the stored version doesn't match — the FTS
-  // index is rebuilt from the notes table so no vault reindex is needed.
+  // One posting list per document, with positions. The previous projection
+  // is unavailable after an edit, hence native contentless deletion.
   const ftsVersion = (
     db.prepare("SELECT value FROM settings WHERE key = 'fts_schema_version'").get() as
       { value: string } | undefined
   )?.value;
 
-  if (ftsVersion !== '3') {
+  if (ftsVersion !== '4') {
+    if (db.prepare('SELECT 1 FROM notes LIMIT 1').get())
+      throw new Error('Outdated full-text index. Run ohs reindex --force.');
     db.exec(`
       DROP TABLE IF EXISTS notes_fts_bm25;
       DROP TABLE IF EXISTS notes_fts_fuzzy;
@@ -431,7 +451,7 @@ function runMigrations(db: DB): void {
 
       CREATE VIRTUAL TABLE notes_fts_bm25 USING fts5(
         title, aliases, content,
-        content='notes', content_rowid='id',
+        content='', contentless_delete=1,
         tokenize = "unicode61 tokenchars '+#'"
       );
 
@@ -443,16 +463,15 @@ function runMigrations(db: DB): void {
 
       CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
         INSERT INTO notes_fts_bm25(rowid, title, aliases, content)
-          VALUES (new.id, new.title, new.aliases, new.content);
+          VALUES (new.id, new.title, new.aliases, ohs_projection());
         INSERT INTO notes_fts_fuzzy(rowid, title, aliases)
           VALUES (new.id, new.title, new.aliases);
       END;
 
-      CREATE TRIGGER notes_au AFTER UPDATE ON notes BEGIN
-        INSERT INTO notes_fts_bm25(notes_fts_bm25, rowid, title, aliases, content)
-          VALUES('delete', old.id, old.title, old.aliases, old.content);
+      CREATE TRIGGER notes_au AFTER UPDATE OF content_hash ON notes BEGIN
+        DELETE FROM notes_fts_bm25 WHERE rowid=old.id;
         INSERT INTO notes_fts_bm25(rowid, title, aliases, content)
-          VALUES (new.id, new.title, new.aliases, new.content);
+          VALUES (new.id, new.title, new.aliases, ohs_projection());
         INSERT INTO notes_fts_fuzzy(notes_fts_fuzzy, rowid, title, aliases)
           VALUES('delete', old.id, old.title, old.aliases);
         INSERT INTO notes_fts_fuzzy(rowid, title, aliases)
@@ -460,16 +479,14 @@ function runMigrations(db: DB): void {
       END;
 
       CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN
-        INSERT INTO notes_fts_bm25(notes_fts_bm25, rowid, title, aliases, content)
-          VALUES('delete', old.id, old.title, old.aliases, old.content);
+        DELETE FROM notes_fts_bm25 WHERE rowid=old.id;
         INSERT INTO notes_fts_fuzzy(notes_fts_fuzzy, rowid, title, aliases)
           VALUES('delete', old.id, old.title, old.aliases);
       END;
 
-      INSERT INTO notes_fts_bm25(notes_fts_bm25) VALUES('rebuild');
       INSERT INTO notes_fts_fuzzy(notes_fts_fuzzy) VALUES('rebuild');
 
-      INSERT OR REPLACE INTO settings(key, value) VALUES('fts_schema_version', '3');
+      INSERT OR REPLACE INTO settings(key, value) VALUES('fts_schema_version', '4');
     `);
   }
 }
@@ -555,6 +572,7 @@ export function openDb(): DB {
   );
   try {
     sqliteVec.load(db);
+    installProjectionInput(db);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     _db = db;
@@ -663,6 +681,7 @@ export function getDb(): DB {
 
 export function closeDb(): void {
   if (!_db) return;
+  closeRenderer();
   _db.close();
   _db = null;
   _ownership = null;
@@ -794,7 +813,7 @@ interface NoteRow {
   title: string;
   tags: string;
   aliases: string | null;
-  content: string;
+  content_hash: string;
   frontmatter: string;
   mtime: number;
   hash: string;
@@ -852,12 +871,14 @@ export interface PreparedIndexNote {
   mtime: number;
   hash: string;
   embeddingContext?: string | null;
+  targets?: DocumentTargets;
   bodyStart?: number;
   parts?: readonly SourcePart[];
   frontmatterRaw?: string;
   chunks: {
     text: string;
     headingPath?: string | null;
+    headingRanges?: [number, number][];
     embedding: Float32Array | null;
     charStart?: number | null;
     charEnd?: number | null;
@@ -1016,66 +1037,15 @@ export function upsertNote(
       if (!existing || existing.title !== note.title || existing.aliases !== aliasesJson)
         invalidateWikiLinks(db);
 
-      const fmString = note.frontmatter ? yamlStringify(note.frontmatter) : '';
-
-      if (existing) {
-        // Delete existing chunk vectors before cascade-deleting chunks
-        deleteVecChunksForNote(db, existing.id);
-
-        db.prepare(
-          `
-      UPDATE notes SET title = ?, tags = ?, aliases = ?, content = ?, frontmatter = ?, mtime = ?, hash = ?, embedding_context = ?
-      WHERE path = ?
-    `,
-        ).run(
-          note.title,
-          JSON.stringify(note.tags),
-          aliasesJson,
-          note.content,
-          fmString,
-          note.mtime,
-          note.hash,
-          note.embeddingContext ?? null,
-          note.path,
-        );
-
-        db.prepare('DELETE FROM chunks WHERE note_id = ?').run(existing.id);
-
-        const noteId = existing.id;
-        replaceNoteAliases(db, noteId, aliases);
-        replaceNoteTags(db, noteId, note.tags);
-        replaceNoteFrontmatterFields(db, noteId, note.frontmatter);
-        insertChunks(db, noteId, note.chunks);
-        logEvent('updated', note.path);
-        bumpDbVersion();
-      } else {
-        const result = db
-          .prepare(
-            `
-      INSERT INTO notes (path, title, tags, aliases, content, frontmatter, mtime, hash, embedding_context)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `,
-          )
-          .run(
-            note.path,
-            note.title,
-            JSON.stringify(note.tags),
-            aliasesJson,
-            note.content,
-            fmString,
-            note.mtime,
-            note.hash,
-            note.embeddingContext ?? null,
-          );
-
-        const noteId = result.lastInsertRowid as number;
-        replaceNoteAliases(db, noteId, aliases);
-        replaceNoteTags(db, noteId, note.tags);
-        replaceNoteFrontmatterFields(db, noteId, note.frontmatter);
-        insertChunks(db, noteId, note.chunks);
-        logEvent('added', note.path);
-        bumpDbVersion();
-      }
+      if (existing) deleteVecChunksForNote(db, existing.id);
+      const noteId = writeDocument(db, note, aliasesJson, existing?.id);
+      if (existing) db.prepare('DELETE FROM chunks WHERE note_id = ?').run(noteId);
+      replaceNoteAliases(db, noteId, aliases);
+      replaceNoteTags(db, noteId, note.tags);
+      replaceNoteFrontmatterFields(db, noteId, note.frontmatter);
+      insertChunks(db, noteId, note);
+      logEvent(existing ? 'updated' : 'added', note.path);
+      bumpDbVersion();
       if (fresh && note.chunks.some((chunk) => chunk.embedding !== null)) {
         db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_model', ?)").run(
           context.modelName,
@@ -1090,21 +1060,72 @@ export function upsertNote(
   });
 }
 
-function insertChunks(db: DB, noteId: number, chunks: PreparedIndexNote['chunks']): void {
+// The same write supplies the FTS trigger for ordinary and staged publication.
+function writeDocument(
+  db: DB,
+  note: PreparedIndexNote,
+  aliases: string | null,
+  id?: number,
+): number {
+  const yaml = note.frontmatter ? yamlStringify(note.frontmatter) : '';
+  const targets = note.targets ?? markdownTargets(note.content, note.frontmatterRaw ?? yaml);
+  const json = JSON.stringify(targets);
+  const values = [
+    note.title,
+    JSON.stringify(note.tags),
+    aliases,
+    digest(note.content),
+    note.bodyStart ?? 0,
+    note.parts ? JSON.stringify(note.parts) : null,
+    preview(note.content),
+    json.length <= 8192 ? json : null,
+    yaml,
+    note.mtime,
+    note.hash,
+    note.embeddingContext ?? null,
+  ];
+  return withProjection(db, note.content, () => {
+    if (id !== undefined) {
+      db.prepare(
+        `UPDATE notes SET title=?, tags=?, aliases=?, content_hash=?, body_start=?, parts=?, excerpt=?, targets=?,
+ frontmatter=?,mtime=?,hash=?,embedding_context=? WHERE id=?`,
+      ).run(...values, id);
+      return id;
+    }
+    return Number(
+      db
+        .prepare(
+          `INSERT INTO notes(title,tags,aliases,content_hash,body_start,parts,excerpt,targets,frontmatter,mtime,hash,embedding_context,path)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(...values, note.path).lastInsertRowid,
+    );
+  });
+}
+
+function insertChunks(db: DB, noteId: number, note: PreparedIndexNote): void {
+  const { chunks } = note;
+  if (!chunks.length) return;
   const insertChunk = db.prepare(
-    'INSERT INTO chunks (note_id, chunk_index, text, heading_path, embedding_status, char_start, char_end, source_spans) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO chunks (note_id, chunk_index, start,end,page,region,heading_ranges,heading_path, embedding_status, char_start, char_end, source_spans) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
   );
   const insertVec = db.prepare('INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?, ?)');
 
   for (let i = 0; i < chunks.length; i++) {
     const { text, headingPath, embedding, charStart, charEnd, sourceSpans } = chunks[i]!;
     validateChunkSourceSpans(chunks[i]!);
+    const chunk = chunks[i]!;
+    const start = chunk.start ?? Math.max(0, note.content.indexOf(text));
     const status = embedding !== null ? 'ok' : 'failed';
     const result = insertChunk.run(
       noteId,
       i,
-      text,
-      headingPath ?? null,
+      start,
+      chunk.end ?? start + text.length,
+      chunk.page ?? null,
+      chunk.region ? JSON.stringify(chunk.region) : null,
+      chunk.headingRanges ? JSON.stringify(chunk.headingRanges) : null,
+      chunk.headingRanges ? null : (headingPath ?? null),
       status,
       charStart ?? null,
       charEnd ?? null,
@@ -1652,23 +1673,32 @@ export function getStats(): {
 export interface FailedChunk {
   path: string;
   title: string;
-  chunkIndex: number;
-  headingPath: string | null;
+  chunk_index: number;
+  heading_path: string | null;
   text: string;
 }
 
 export function getFailedChunks(limit = 100): FailedChunk[] {
   const db = getDb();
-  return db
+  const rows = db
     .prepare(
-      `SELECT n.path, n.title, c.chunk_index, c.heading_path, c.text
-       FROM chunks c
-       JOIN notes n ON n.id = c.note_id
-       WHERE c.embedding_status = 'failed'
-       ORDER BY n.path, c.chunk_index
-       LIMIT ?`,
+      `SELECT n.path,n.title,c.chunk_index,c.start,c.end,c.heading_path,c.heading_ranges
+  FROM chunks c JOIN notes n ON n.id=c.note_id WHERE c.embedding_status='failed'
+  ORDER BY n.path,c.chunk_index LIMIT ?`,
     )
-    .all(limit) as FailedChunk[];
+    .all(limit) as Array<FragmentRow & { title: string; chunk_index: number }>;
+  return withDocumentReads(() =>
+    rows.map((row) => {
+      const fragment = fragmentText(db, row);
+      return {
+        path: row.path,
+        title: row.title,
+        chunk_index: row.chunk_index,
+        heading_path: fragment?.heading ?? null,
+        text: fragment?.text ?? '',
+      };
+    }),
+  );
 }
 
 /**
@@ -1923,9 +1953,6 @@ export function replaceActiveIndex(
     );
     db.prepare("DELETE FROM settings WHERE key IN ('embedding_model','embedding_dim')").run();
     initVecTable(lease, target.embeddingDim);
-    const insert = db.prepare(
-      'INSERT INTO notes(path,title,tags,aliases,content,frontmatter,mtime,hash,embedding_context) VALUES(?,?,?,?,?,?,?,?,?)',
-    );
     const link = db.prepare('INSERT OR IGNORE INTO links(from_path,to_path) VALUES(?,?)');
     const markdown = db.prepare(
       'INSERT OR IGNORE INTO markdown_links(from_path,to_path) VALUES(?,?)',
@@ -1933,23 +1960,11 @@ export function replaceActiveIndex(
     const url = db.prepare('INSERT OR IGNORE INTO note_urls(from_path,url,position) VALUES(?,?,?)');
     for (const { note, references } of rows) {
       const aliases = note.aliases ?? [];
-      const id = Number(
-        insert.run(
-          note.path,
-          note.title,
-          JSON.stringify(note.tags),
-          aliases.length ? JSON.stringify(aliases) : null,
-          note.content,
-          note.frontmatter ? yamlStringify(note.frontmatter) : '',
-          note.mtime,
-          note.hash,
-          note.embeddingContext ?? null,
-        ).lastInsertRowid,
-      );
+      const id = writeDocument(db, note, aliases.length ? JSON.stringify(aliases) : null);
       replaceNoteAliases(db, id, aliases);
       replaceNoteTags(db, id, note.tags);
       replaceNoteFrontmatterFields(db, id, note.frontmatter);
-      insertChunks(db, id, note.chunks);
+      insertChunks(db, id, note);
       for (const to of references.links) link.run(note.path, to);
       for (const to of references.markdownLinks) markdown.run(note.path, to);
       for (const [position, value] of [...new Set(references.urls)].entries())
@@ -1958,6 +1973,7 @@ export function replaceActiveIndex(
     const setting = db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)');
     setting.run('embedding_model', target.modelName);
     setting.run(WIKI_LINKS_KEY, '1');
+    setting.run('markdown_links_v1', '1');
     if (target.chunkPolicy) saveChunkPolicy(db, target.chunkPolicy);
     else db.prepare("DELETE FROM settings WHERE key IN ('chunk_tokens','context_length')").run();
     setting.run('content_policy', target.contentPolicySignature ?? CONTENT_POLICY_IDENTITY);

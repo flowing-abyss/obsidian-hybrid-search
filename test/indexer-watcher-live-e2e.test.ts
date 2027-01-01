@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, it, vi } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 
 // LIVE end-to-end: REAL chokidar (NOT mocked) + REAL indexer against a REAL
 // temp vault. Only the network embedding boundary is stubbed. This is the
@@ -49,9 +50,9 @@ const indexedPaths = (): string[] =>
   (getDb().prepare('SELECT path FROM notes').all() as { path: string }[]).map((r) => r.path);
 const indexedContent = (rel: string): string | undefined =>
   (
-    getDb().prepare('SELECT content FROM notes WHERE path = ?').get(rel) as
-      { content: string } | undefined
-  )?.content;
+    getDb().prepare('SELECT content_hash FROM notes WHERE path = ?').get(rel) as
+      { content_hash: string } | undefined
+  )?.content_hash;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (pred: () => boolean, ms = 5000): Promise<boolean> => {
   const start = Date.now();
@@ -157,9 +158,9 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
   it('EDIT: an existing note updates in the index', async () => {
     writeFileSync(abs('two.md'), '# Two edited with more body text here');
     const applied = await waitFor(() => {
-      const row = getDb().prepare('SELECT content FROM notes WHERE path = ?').get('two.md') as
-        { content: string } | undefined;
-      return !!row && row.content.includes('edited');
+      const row = getDb().prepare('SELECT content_hash FROM notes WHERE path = ?').get('two.md') as
+        { content_hash: string } | undefined;
+      return !!row && row.content_hash === digest('# Two edited with more body text here');
     });
     assert.ok(applied, 'edited content should be reflected in the index');
   });
@@ -196,9 +197,7 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
     assert.ok(await waitFor(() => indexedPaths().includes('atomic.md')));
     writeFileSync(abs('atomic.tmp'), '# Replacement content');
     renameSync(abs('atomic.tmp'), abs('atomic.md'));
-    assert.ok(
-      await waitFor(() => indexedContent('atomic.md')?.includes('Replacement content') ?? false),
-    );
+    assert.ok(await waitFor(() => indexedContent('atomic.md') === digest('# Replacement content')));
   });
 
   it('reconciles every note in a moved populated subtree', async () => {

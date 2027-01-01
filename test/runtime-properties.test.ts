@@ -176,12 +176,12 @@ function snapshot() {
   return {
     notes: connection
       .prepare(
-        'SELECT path, title, tags, aliases, content, frontmatter, hash FROM notes ORDER BY path',
+        'SELECT path, title, tags, aliases, content_hash, frontmatter, hash FROM notes ORDER BY path',
       )
       .all(),
     chunks: connection
       .prepare(
-        'SELECT n.path, c.chunk_index, c.text, c.heading_path, c.char_start, c.char_end, c.embedding_status, hex(v.embedding) AS embedding FROM chunks c JOIN notes n ON n.id=c.note_id JOIN vec_chunks v ON v.chunk_id=c.id ORDER BY n.path, c.chunk_index',
+        'SELECT n.path, c.chunk_index, c.start,c.end, c.heading_path, c.char_start, c.char_end, c.embedding_status, hex(v.embedding) AS embedding FROM chunks c JOIN notes n ON n.id=c.note_id JOIN vec_chunks v ON v.chunk_id=c.id ORDER BY n.path, c.chunk_index',
       )
       .all(),
     links: connection.prepare('SELECT * FROM links ORDER BY from_path, to_path').all(),

@@ -90,14 +90,14 @@ function marker(key: string): string | undefined {
 }
 
 describe('link migration completion after full vault reindex', () => {
-  it('repairs old basename fallbacks from stored text without embedding or rewriting unchanged links', async () => {
+  it('repairs old basename fallbacks from stored targets without embedding or rewriting unchanged links', async () => {
     writeLinkedNotes();
     await indexVaultSync();
     const db = getDb();
     db.exec(`
       DELETE FROM settings WHERE key = 'links_v2';
       INSERT OR REPLACE INTO settings(key, value) VALUES('links_v1', '1');
-      UPDATE notes SET content = '[[missing/z-target]]' WHERE path = 'a-source.md';
+      UPDATE notes SET targets = '{"wiki":["missing/z-target"],"local":[],"urls":[]}' WHERE path = 'a-source.md';
     `);
     vi.mocked(embedder.embedDetailed).mockClear();
     await populateMissingLinks();

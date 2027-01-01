@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, it, vi } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 
 vi.mock('chokidar', () => ({
   watch: vi.fn().mockReturnValue({
@@ -17,6 +18,7 @@ process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 
 const {
   closeDb,
+  upsertNote,
   openDb,
   wipeDatabaseFiles,
   getNoteByPath,
@@ -76,15 +78,16 @@ describe('indexFile oversized embedding recovery', () => {
       assert.equal(result, 'indexed');
       const note = getNoteByPath('issue-33.md');
       assert.ok(note);
-      assert.equal(note.content, body);
+      assert.equal(note.content_hash, digest(body));
       const rows = getDb()
         .prepare(
-          `SELECT chunk_index, text, heading_path, embedding_status, char_start, char_end
+          `SELECT chunk_index, start,end, heading_path, embedding_status, char_start, char_end
            FROM chunks WHERE note_id = ? ORDER BY chunk_index`,
         )
         .all(note.id) as Array<{
         chunk_index: number;
-        text: string;
+        start: number;
+        end: number;
         heading_path: string | null;
         embedding_status: string;
         char_start: number;
@@ -97,7 +100,7 @@ describe('indexFile oversized embedding recovery', () => {
       );
       for (const row of rows) {
         assert.equal(row.embedding_status, 'ok');
-        assert.equal(row.text, body.slice(row.char_start, row.char_end));
+        assert.equal(body.slice(row.start, row.end), body.slice(row.char_start, row.char_end));
       }
       for (let index = 1; index < rows.length; index++) {
         assert.ok(rows[index - 1]!.char_start <= rows[index]!.char_start);
@@ -111,7 +114,7 @@ describe('indexFile oversized embedding recovery', () => {
       }
       assert.ok(
         rows.some((row) => row.heading_path?.includes('## References')),
-        JSON.stringify(rows.map((row) => [row.text, row.heading_path])),
+        JSON.stringify(rows.map((row) => [body.slice(row.start, row.end), row.heading_path])),
       );
       assert.ok(detailedSpy.mock.calls.length > 1);
     } finally {
@@ -417,12 +420,24 @@ describe('populateMissingLinks', () => {
     initVecTable(4);
 
     const db = getDb();
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('link-source.md', 'Source', '[]', 'See [[link-target]] for more.', '', 1, 'h1');
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('link-target.md', 'Target', '[]', 'Target content.', '', 1, 'h2');
+    upsertNote({
+      path: 'link-source.md',
+      title: 'Source',
+      tags: [],
+      content: 'See [[link-target]] for more.',
+      mtime: 1,
+      hash: 'h1',
+      chunks: [],
+    });
+    upsertNote({
+      path: 'link-target.md',
+      title: 'Target',
+      tags: [],
+      content: 'Target content.',
+      mtime: 1,
+      hash: 'h2',
+      chunks: [],
+    });
 
     await populateMissingLinks();
 
@@ -456,20 +471,24 @@ describe('populateMissingMarkdownReferences', () => {
     initVecTable(4);
 
     const db = getDb();
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'folder/source.md',
-      'Source',
-      '[]',
-      'See [Target](../target.md) and https://second.example then https://first.example.',
-      '',
-      1,
-      'h1',
-    );
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('target.md', 'Target', '[]', 'Target content.', '', 1, 'h2');
+    upsertNote({
+      path: 'folder/source.md',
+      title: 'Source',
+      tags: [],
+      content: 'See [Target](../target.md) and https://second.example then https://first.example.',
+      mtime: 1,
+      hash: 'h1',
+      chunks: [],
+    });
+    upsertNote({
+      path: 'target.md',
+      title: 'Target',
+      tags: [],
+      content: 'Target content.',
+      mtime: 1,
+      hash: 'h2',
+      chunks: [],
+    });
 
     await populateMissingMarkdownReferences();
 
@@ -514,10 +533,15 @@ describe('cleanupStaleNotes', () => {
     openDb();
     initVecTable(4);
 
-    const db = getDb();
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('gone.md', 'Gone', '[]', 'Content.', '', 1, 'h1');
+    upsertNote({
+      path: 'gone.md',
+      title: 'Gone',
+      tags: [],
+      content: 'Content.',
+      mtime: 1,
+      hash: 'h1',
+      chunks: [],
+    });
 
     cleanupStaleNotes(new Set<string>());
     const note = getNoteByPath('gone.md');
@@ -529,10 +553,15 @@ describe('cleanupStaleNotes', () => {
     openDb();
     initVecTable(4);
     writeFileSync(path.join(vaultDir, 'still-here.md'), '# Still Here');
-    const db = getDb();
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('still-here.md', 'Still', '[]', 'Content.', '', 1, 'h1');
+    upsertNote({
+      path: 'still-here.md',
+      title: 'Still',
+      tags: [],
+      content: 'Content.',
+      mtime: 1,
+      hash: 'h1',
+      chunks: [],
+    });
 
     cleanupStaleNotes(new Set(['still-here.md']));
     const note = getNoteByPath('still-here.md');
@@ -823,7 +852,6 @@ describe('indexVaultSync', () => {
     openDb();
     initVecTable(4);
 
-    const { upsertNote } = await import('./helpers/owned-storage.js');
     upsertNote({
       path: 'temp-ignore.md',
       title: 'Ignore me',
@@ -1079,7 +1107,10 @@ describe('typed SQLite recovery', () => {
         assert.deepEqual(snapshotSibling(), completedSibling);
         assert.ok(completedSibling && completedSibling.chunks.length > 0);
         assert.equal(completedSibling.fts.length, 1);
-        assert.equal(getNoteByPath(targetPath)?.content, 'Target recoveryneedle body.');
+        assert.equal(
+          getNoteByPath(targetPath)?.content_hash,
+          digest('Target recoveryneedle body.'),
+        );
         assert.equal(
           getDb()
             .prepare(

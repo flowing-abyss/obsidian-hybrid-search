@@ -37,18 +37,18 @@ import {
   hasVecTable,
   resolveNotePath,
 } from '../storage/db.js';
+import { readDependencies, withDocumentReads } from '../storage/document-text.js';
 import { getIndexVersion } from '../storage/index-state.js';
 import {
   assertSearchStorageReady,
   createFuzzyTitleReader,
-  createNoteContentReader,
   createVectorReader,
   findExactAliasRows,
-  findSnippetHeading,
   listNoteIdentities,
   prepareBm25Rows,
   readChunksForPaths,
   readFirstChunkTexts,
+  readFragment,
   readNoteContent,
   readNoteIdentity,
   readSnippetContents,
@@ -488,54 +488,6 @@ function formatChunkSnippet(
   return `${headingPath}\n${continuationPrefix}${body}`;
 }
 
-/**
- * Look up the heading_path for the section containing the given BM25 snippet text.
- *
- * Strategy 1 — chunk lookup: works when the note was split into section chunks
- * (contextLength < note size). Finds the chunk whose text contains the snippet key.
- *
- * Strategy 2 — content scan fallback: used when the entire note is stored as one
- * chunk (large-context models like OpenAI text-embedding-3-small fit whole notes).
- * Finds the snippet position in notes.content, then walks backwards to build the
- * heading chain from surrounding headings.
- */
-function getHeadingPathForSnippet(notePath: string, snippetText: string): string | null {
-  assertSearchStorageReady();
-  const clean = snippetText
-    .replace(/^\.\.\./, '')
-    .replace(/\.\.\.$/, '')
-    .trim();
-  if (clean.length < 15) return null;
-  const key = clean.slice(0, 60);
-
-  // Strategy 1: chunk-based lookup
-  try {
-    const row = findSnippetHeading(notePath, key);
-    if (row?.heading_path) return row.heading_path;
-  } catch {
-    // heading_path column may not exist yet (pre-reindex) — fall through to strategy 2
-  }
-
-  // Strategy 2: scan note content up to the snippet position
-  const note = readNoteContent(notePath);
-  if (!note?.content) return null;
-
-  const pos = note.content.indexOf(key);
-  if (pos === -1) return null;
-
-  const before = note.content.slice(0, pos);
-  const headingSlots: (string | null)[] = [null, null, null, null, null, null];
-  for (const line of before.split('\n')) {
-    const heading = parseMarkdownHeadingLine(line);
-    if (heading) {
-      headingSlots[heading.level - 1] = `${heading.marker} ${heading.text}`;
-      for (let i = heading.level; i < 6; i++) headingSlots[i] = null;
-    }
-  }
-  const chain = headingSlots.filter((s): s is string => s !== null);
-  return chain.length > 0 ? chain.join(' > ') : null;
-}
-
 type Bm25ChunkData = {
   headingPath: string | null;
   chunkText: string;
@@ -552,23 +504,9 @@ function getChunkDataForBm25Results(results: RawResult[]): Map<string, Bm25Chunk
 
   const uniquePaths = Array.from(new Set(snippetKeys.keys()));
 
-  try {
-    const rows = readChunksForPaths(uniquePaths);
-
-    const chunkData = matchChunkDataFromRows(rows, snippetKeys);
-    fillMissingChunkData(chunkData, snippetKeys);
-    return chunkData;
-  } catch {
-    const fallback = new Map<string, Bm25ChunkData>();
-    for (const result of results) {
-      const key = snippetKeys.get(result.path) ?? '';
-      const headingPath = getHeadingPathForSnippet(result.path, result.snippet);
-      if (headingPath) {
-        fallback.set(result.path, { headingPath, chunkText: key, charStart: null, charEnd: null });
-      }
-    }
-    return fallback;
-  }
+  const chunkData = matchChunkDataFromRows(readChunksForPaths(uniquePaths), snippetKeys);
+  fillMissingChunkData(chunkData, snippetKeys);
+  return chunkData;
 }
 
 function getSnippetKeysForHeadingLookup(results: RawResult[]): Map<string, string> {
@@ -617,10 +555,9 @@ function fillMissingChunkData(
   chunkData: Map<string, Bm25ChunkData>,
   snippetKeys: Map<string, string>,
 ): void {
-  const readContent = createNoteContentReader();
   for (const [notePath, key] of snippetKeys) {
     if (chunkData.has(notePath)) continue;
-    const note = readContent(notePath);
+    const note = readNoteContent(notePath);
     if (!note?.content) continue;
     // Set data even when there's no heading before the match (headingPath may be null)
     if (!note.content.includes(key)) continue;
@@ -690,6 +627,7 @@ function searchVector(
       const rows = readRows();
 
       return rows.map((row) => {
+        const fragment = readFragment(row);
         // cosine similarity from L2 for unit vectors: cos = 1 - L2² / 2
         const similarity = Math.max(0, 1 - (row.distance * row.distance) / 2);
         return {
@@ -697,17 +635,21 @@ function searchVector(
           title: row.title ?? '',
           tags: row.tags ?? '[]',
           aliases: row.aliases,
-          snippet: formatChunkSnippet(row.heading_path, row.chunk_text, row.chunk_index > 0),
-          chunkText: row.chunk_text,
+          snippet: fragment
+            ? formatChunkSnippet(fragment.heading, fragment.text, row.chunk_index > 0)
+            : '',
+          chunkText: fragment?.text,
           score: similarity,
           scores: { semantic: similarity },
-          semanticAnchor: {
-            kind: 'semantic' as const,
-            headingPath: row.heading_path ?? null,
-            matchText: buildMatchText(row.chunk_text),
-            charStart: row.char_start ?? null,
-            charEnd: row.char_end ?? null,
-          },
+          semanticAnchor: fragment
+            ? {
+                kind: 'semantic' as const,
+                headingPath: fragment.heading,
+                matchText: buildMatchText(fragment.text),
+                charStart: row.char_start ?? null,
+                charEnd: row.char_end ?? null,
+              }
+            : undefined,
         };
       });
     } catch (error) {
@@ -1090,7 +1032,23 @@ class LRUCache<V> {
   }
 }
 
-const searchCache = new LRUCache<SearchResult[]>(100);
+const searchCache = new LRUCache<{ results: SearchResult[]; sources: Map<string, string> }>(100);
+function cachedResults(key: string) {
+  const item = searchCache.get(key);
+  if (!item) return;
+  const reader = createNoteSourceReader(config.vaultPath);
+  try {
+    for (const [path, fingerprint] of item.sources)
+      if (!fingerprint || reader.fingerprint(path) !== fingerprint) return;
+  } catch {
+    return;
+  }
+  return item.results;
+}
+function cacheResults(key: string, results: SearchResult[]) {
+  const sources = readDependencies();
+  if (sources) searchCache.set(key, { results, sources });
+}
 
 /** Ceiling used when the caller asks for "no limit" (limit === 0). Mirrors the
  *  filter-only branch's FETCH_ALL so both paths cap the vault the same way. */
@@ -1113,8 +1071,16 @@ function cacheKey(input: string, options: SearchOptions): string {
   return `v${getDbVersion()}_${getIndexVersion()}\0${activeModelName()}\0${getStoredModel()}\0${input}\0${options.mode ?? ''}\0${scopeStr}\0${options.limit ?? ''}\0${options.threshold ?? ''}\0${tagStr}\0${fmStr}\0${options.snippetLength ?? ''}\0${options.notePath ?? ''}\0${rerankStr}\0${queriesStr}\0${anchorsStr}`;
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- primary search entry-point; complexity is inherent in the multi-mode, multi-filter pipeline
 export async function search(input: string, options: SearchOptions = {}): Promise<SearchResult[]> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const version = getDbVersion();
+    const results = await withDocumentReads(() => runSearch(input, options));
+    if (getDbVersion() === version) return results;
+  }
+  throw new Error('The index changed repeatedly during search. Retry the query.');
+}
+// eslint-disable-next-line sonarjs/cognitive-complexity -- primary search entry-point; complexity is inherent in the multi-mode, multi-filter pipeline
+async function runSearch(input: string, options: SearchOptions): Promise<SearchResult[]> {
   const mode = options.mode ?? 'hybrid';
   const limit = options.limit ?? 10;
   const threshold = options.threshold ?? 0.0;
@@ -1152,7 +1118,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
       ? options.frontmatter.join(',')
       : (options.frontmatter ?? '');
     const key = `related\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
-    const cached = searchCache.get(key);
+    const cached = cachedResults(key);
     if (cached) return cached;
     let related = searchRelated(resolvedPath, maxDepth, direction, snippetLength, linkType);
     // Apply scope, tag, and frontmatter filters (related bypasses the normal pipeline)
@@ -1188,7 +1154,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     related.forEach((r, i) => {
       r.rank = i + 1;
     });
-    searchCache.set(key, related);
+    cacheResults(key, related);
     return related;
   }
 
@@ -1200,7 +1166,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
 
   if (!input && !isPathLookup && (hasFrontmatterFilter || hasTagFilter || hasScopeFilter)) {
     const fmKey = cacheKey('', options);
-    const cachedFm = searchCache.get(fmKey);
+    const cachedFm = cachedResults(fmKey);
     if (cachedFm) return cachedFm;
 
     // Always fetch a large batch so filters can see the full vault, then slice to limit.
@@ -1258,7 +1224,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
       return sr;
     });
 
-    searchCache.set(fmKey, finalResults);
+    cacheResults(fmKey, finalResults);
 
     return finalResults;
   }
@@ -1269,7 +1235,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     const note = getNoteByPath(normalizeNotePath(resolvedPath));
     if (note) key += `\0${note.mtime}`;
   }
-  const cached = searchCache.get(key);
+  const cached = cachedResults(key);
   if (cached) {
     // A warm cache must still report an incompatible query provider. Rebuilds
     // invalidate by db_version; this also covers cached lexical-only fallback.
@@ -1404,7 +1370,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     }
   }
 
-  searchCache.set(key, final);
+  cacheResults(key, final);
   return final;
 }
 
@@ -1609,7 +1575,9 @@ async function getSimilaritySource(normalizedPath: string): Promise<{
   if (stored.embeddings.length > 0) return stored;
 
   const modelName = activeModelName();
-  const f32 = await embedQuery(`${note.title}\n\n${note.content}`);
+  const current = readNoteContent(normalizedPath);
+  if (!current) return null;
+  const f32 = await embedQuery(`${note.title}\n\n${current.content}`);
   if (!f32) return null;
   return { embeddings: [f32], modelName };
 }

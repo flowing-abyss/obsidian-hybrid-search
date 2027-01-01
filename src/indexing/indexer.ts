@@ -4,11 +4,8 @@ import { readdirSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CONTENT_POLICY_IDENTITY } from '../content/content-ignore.js';
-import { markdownDocument } from '../content/document.js';
-import {
-  extractMarkdownReferences,
-  resolveMarkdownNoteLinks,
-} from '../content/markdown-references.js';
+import { markdownDocument, markdownTargets, type DocumentTargets } from '../content/document.js';
+import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
 import { parseWikilinks } from '../content/note-extractor.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
@@ -194,16 +191,13 @@ function toVaultRelativePath(fullPath: string): string {
 
 function resolveMarkdownReferencesForNote(
   fromPath: string,
-  content: string,
-  existingPaths = getExistingNotePathSet(),
-): { links: string[]; urls: string[] } {
-  const references = extractMarkdownReferences(content);
-  const links = resolveMarkdownNoteLinks(
-    fromPath,
-    references.localDestinations.map((link) => link.destination),
-    existingPaths,
-  );
-  return { links, urls: references.urls };
+  targets: DocumentTargets,
+  existingPaths: Set<string>,
+) {
+  return {
+    links: resolveMarkdownNoteLinks(fromPath, targets.local, existingPaths),
+    urls: targets.urls,
+  };
 }
 
 function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generator<string> {
@@ -385,20 +379,18 @@ export function createPreparedReferenceResolver(rows: ReturnType<typeof readWiki
   const wiki = createWikilinkResolver(rows);
   let paths: Set<string> | undefined;
   return (
-    note: Pick<PreparedIndexNote, 'path' | 'content'>,
+    note: Pick<PreparedIndexNote, 'path' | 'content' | 'targets'>,
     frontmatterRaw: string,
   ): NoteReferences => {
-    const references = extractMarkdownReferences(note.content);
-    const links = wiki(frontmatterRaw + '\n' + note.content, note.path);
-    if (references.localDestinations.length === 0)
-      return { links, markdownLinks: [], urls: references.urls };
+    const targets = note.targets ?? markdownTargets(note.content, frontmatterRaw);
+    const links = wiki(targets.wiki, note.path);
+    if (!targets.local.length) return { links, markdownLinks: [], urls: targets.urls };
     paths ??= new Set(rows.map((row) => row.path));
-    const markdownLinks = resolveMarkdownNoteLinks(
-      note.path,
-      references.localDestinations.map((link) => link.destination),
-      paths,
-    );
-    return { links, markdownLinks, urls: references.urls };
+    return {
+      links,
+      markdownLinks: resolveMarkdownNoteLinks(note.path, targets.local, paths),
+      urls: targets.urls,
+    };
   };
 }
 
@@ -406,23 +398,15 @@ function resolvePreparedReferences(
   note: PreparedIndexNote,
   frontmatterRaw: string,
 ): NoteReferences {
-  const text = frontmatterRaw + '\n' + note.content;
-  const wiki = parseWikilinks(text);
-  const references = extractMarkdownReferences(note.content);
-  // Ordinary plain notes must not scan the catalog as the vault grows.
-  if (wiki.length === 0) {
-    if (references.localDestinations.length === 0)
-      return { links: [], markdownLinks: [], urls: references.urls };
+  const targets = note.targets ?? markdownTargets(note.content, frontmatterRaw);
+  if (!targets.wiki.length) {
+    if (!targets.local.length) return { links: [], markdownLinks: [], urls: targets.urls };
     const paths = getExistingNotePathSet();
     paths.add(note.path);
     return {
       links: [],
-      markdownLinks: resolveMarkdownNoteLinks(
-        note.path,
-        references.localDestinations.map((link) => link.destination),
-        paths,
-      ),
-      urls: references.urls,
+      markdownLinks: resolveMarkdownNoteLinks(note.path, targets.local, paths),
+      urls: targets.urls,
     };
   }
   const rows = readWikiCatalogRows();
@@ -598,7 +582,7 @@ export async function populateMissingLinks(run: IndexRunContext): Promise<void> 
 
 /**
  * One-time migration: populate resolved Markdown file links and external URLs
- * from stored note content for all notes indexed before this feature existed.
+ * from indexed target metadata for all notes indexed before this feature existed.
  */
 // eslint-disable-next-line @typescript-eslint/require-await
 export async function populateMissingMarkdownReferences(run: IndexRunContext): Promise<void> {
@@ -1316,10 +1300,9 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
 
 function createWikilinkResolver(
   rows?: ReturnType<typeof readWikiCatalogRows>,
-): (content: string, fromPath: string) => string[] {
+): (raw: string[], fromPath: string) => string[] {
   let resolve: ReturnType<typeof createWikiTargetResolver> | undefined;
-  return (content, fromPath) => {
-    const raw = parseWikilinks(content);
+  return (raw, fromPath) => {
     if (raw.length === 0) return [];
     resolve ??= createWikiTargetResolver(rows ?? readWikiCatalogRows());
     const links = new Set<string>();
@@ -1332,5 +1315,5 @@ function createWikilinkResolver(
 }
 
 export function resolveWikilinks(content: string, fromPath: string): string[] {
-  return createWikilinkResolver()(content, fromPath);
+  return createWikilinkResolver()(parseWikilinks(content), fromPath);
 }

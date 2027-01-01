@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as sqliteVec from 'sqlite-vec';
 import { afterEach, beforeEach, it } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(root, 'dist/src/cli.js');
@@ -333,9 +334,9 @@ it('a foreground rebuild preempts a paused background computation and stale work
   if (process.platform !== 'win32') worker.child.kill('SIGCONT');
   await delay(750);
   const body = inspect((db) =>
-    db.prepare("SELECT content FROM notes WHERE path='blocked.md'").pluck().get(),
+    db.prepare("SELECT content_hash FROM notes WHERE path='blocked.md'").pluck().get(),
   );
-  assert.equal(body, 'Current replacement content');
+  assert.equal(body, digest('Current replacement content'));
   assert.equal(statSync(path.join(vault, '.obsidian-hybrid-search.db')).ino, inode);
   assert.equal(
     inspect((db) => db.prepare('PRAGMA integrity_check').pluck().get()),

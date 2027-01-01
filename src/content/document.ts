@@ -1,6 +1,7 @@
 import { chunkNote } from './chunker.js';
 import { mapContentRange, type ContentProjection, type SourcePart } from './content-ignore.js';
-import { extractMarkdownNote, extractNoteTags } from './note-extractor.js';
+import { extractMarkdownReferences } from './markdown-references.js';
+import { extractMarkdownNote, extractNoteTags, parseWikilinks } from './note-extractor.js';
 
 /** Offsets address the searchable projection. Only the extractor assigns source coordinates. */
 export interface DocumentSegment {
@@ -19,6 +20,7 @@ export interface ExtractedDocument {
   aliases?: string[];
   frontmatter?: Record<string, unknown>;
   frontmatterRaw?: string;
+  targets?: DocumentTargets;
   bodyStart?: number;
   projection?: ContentProjection;
 }
@@ -46,6 +48,7 @@ export async function markdownDocument(
     aliases,
     frontmatter,
     frontmatterRaw,
+    targets: markdownTargets(text, frontmatterRaw),
     bodyStart: raw.length - content.length,
     projection,
     tags: projection.segments ? extractNoteTags(text, frontmatter) : parsed.tags,
@@ -68,3 +71,13 @@ export function sourceLocation(doc: ExtractedDocument, start: number, end: numbe
   if (!segment) throw new Error('Fragment is outside the extracted document');
   return { page: segment.page, region: segment.region };
 }
+
+export function markdownTargets(content: string, frontmatterRaw = '') {
+  const refs = extractMarkdownReferences(content);
+  return {
+    wiki: parseWikilinks(frontmatterRaw + '\n' + content),
+    local: refs.localDestinations.map((d) => d.destination),
+    urls: refs.urls,
+  };
+}
+export type DocumentTargets = ReturnType<typeof markdownTargets>;

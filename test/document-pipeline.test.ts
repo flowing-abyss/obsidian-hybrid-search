@@ -128,3 +128,29 @@ it('uses the extractor’s segmentation and keeps page addresses through model r
     );
   });
 });
+
+it('uses a bounded indexed preview, never current text or stale anchors after replacement', async () => {
+  const name = 'stale.md',
+    file = path.join(vault, name);
+  const original = 'oldneedle ' + 'Measured original words. '.repeat(60) + 'lastmarker';
+  writeFileSync(file, original);
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+  });
+  const options = { mode: 'fulltext' as const, anchors: true, snippetLength: 9999 };
+  const [hit] = await search('oldneedle', options);
+  assert.ok(hit?.previewAnchors?.length);
+  assert.match(hit.snippet, /lastmarker/);
+  writeFileSync(file, original.replace('oldneedle', 'newneedle'));
+  const [stale] = await search('oldneedle', options);
+  assert.equal(stale?.score, hit.score);
+  assert.equal(stale.snippet, original.slice(0, 300).trim());
+  assert.equal(stale.previewAnchors, undefined);
+  assert.ok(!JSON.stringify(stale).includes('newneedle'));
+  rmSync(file);
+  storage.closeDb();
+  storage.openDb();
+  assert.equal((await search('oldneedle', options))[0]?.snippet, stale.snippet);
+  writeFileSync(file, original);
+  assert.deepEqual((await search('oldneedle', options))[0], hit);
+});

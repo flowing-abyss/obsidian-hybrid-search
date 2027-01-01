@@ -21,7 +21,7 @@ const {
   closeDb,
   openDb,
   initVecTable,
-  upsertNote,
+  upsertSearchNote: upsertNote,
   upsertLinks,
   upsertMarkdownLinks,
   upsertNoteUrls,
@@ -1647,9 +1647,16 @@ describe('readNotes', () => {
     writeFileSync(path.join(vaultDir, 'bad-tags.md'), 'Content.');
     // Insert a note with invalid JSON in the tags column directly
     const db = getDb();
-    db.prepare(
-      'INSERT OR REPLACE INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('bad-tags.md', 'Bad Tags', 'not-json', 'Content.', '', 1, 'h-bad');
+    upsertNote({
+      path: 'bad-tags.md',
+      title: 'Bad Tags',
+      tags: [],
+      content: 'Content.',
+      mtime: 1,
+      hash: 'h-bad',
+      chunks: [],
+    });
+    db.prepare("UPDATE notes SET tags='not-json' WHERE path='bad-tags.md'").run();
 
     const results = readNotes(['bad-tags.md']);
     assert.equal(results.length, 1);

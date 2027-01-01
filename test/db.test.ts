@@ -10,29 +10,6 @@ import * as dbOwnership from './helpers/owned-storage.js';
 const vaultDir = mkdtempSync(path.join(tmpdir(), 'ohs-test-'));
 process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 
-writeFileSync(
-  path.join(vaultDir, 'zettelkasten-deep.md'),
-  '# Zettelkasten Deep Dive\n\n' +
-    'Zettelkasten zettelkasten zettelkasten. The zettelkasten method by Niklas Luhmann ' +
-    'uses atomic zettelkasten notes linked together. Zettelkasten enables emergent knowledge ' +
-    'through zettelkasten connections. Every zettelkasten note is self-contained.',
-);
-writeFileSync(
-  path.join(vaultDir, 'pkm-overview.md'),
-  '# PKM Overview\n\nPersonal knowledge management covers many methods. ' +
-    'One popular approach is zettelkasten. Others include mind mapping and outlines.',
-);
-writeFileSync(
-  path.join(vaultDir, 'python-notes.md'),
-  '# Python Programming\n\nPython is a versatile language. ' +
-    'It supports functional, object-oriented, and procedural paradigms. ' +
-    'See [[pkm-overview]] for knowledge management analogies.',
-);
-writeFileSync(
-  path.join(vaultDir, 'linker.md'),
-  '# Linker Note\n\nLinks to [[zettelkasten-deep]] and [[pkm-overview]].',
-);
-
 // ─── Module imports (after env is set) ───────────────────────────────────────
 
 const {
@@ -100,7 +77,7 @@ const initialNotes = [
 
 function seedInitialNotes(): void {
   for (const note of initialNotes) {
-    upsertNote({
+    dbOwnership.upsertSearchNote({
       path: note.path,
       title: note.title,
       tags: [],
@@ -1296,9 +1273,15 @@ describe('cleanupNfcPaths migration', () => {
     // but other platforms might). openDb calls cleanupNfcPaths internally.
     const nfcPath = 'caf\u00e9.md'; // NFC é
     const db = getDb();
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(nfcPath, 'Cafe', '[]', 'Content.', '', 1, 'h1');
+    upsertNote({
+      path: nfcPath,
+      title: 'Cafe',
+      tags: [],
+      content: 'Content.',
+      mtime: 1,
+      hash: 'h1',
+      chunks: [],
+    });
     const noteId = (
       db.prepare('SELECT id FROM notes WHERE path = ?').get(nfcPath) as { id: number }
     ).id;
@@ -1465,9 +1448,15 @@ describe('markdown link and URL storage', () => {
 
     const db = getDb();
     for (const notePath of ['source.md', 'target.md', 'other.md']) {
-      db.prepare(
-        'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      ).run(notePath, notePath, '[]', 'content', '', 1, notePath);
+      upsertNote({
+        path: notePath,
+        title: notePath,
+        tags: [],
+        content: 'content',
+        mtime: 1,
+        hash: notePath,
+        chunks: [],
+      });
     }
 
     upsertMarkdownLinks('source.md', ['target.md']);
@@ -1497,9 +1486,15 @@ describe('markdown link and URL storage', () => {
 
     const nfcPath = 'caf\u00e9.md';
     const db = getDb();
-    db.prepare(
-      'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(nfcPath, 'Cafe', '[]', 'Content.', '', 1, 'h1');
+    upsertNote({
+      path: nfcPath,
+      title: 'Cafe',
+      tags: [],
+      content: 'Content.',
+      mtime: 1,
+      hash: 'h1',
+      chunks: [],
+    });
     db.prepare('INSERT INTO markdown_links (from_path, to_path) VALUES (?, ?)').run(
       'other.md',
       nfcPath,
@@ -1653,23 +1648,17 @@ describe('hasVecTable guard', () => {
   beforeAll(() => {
     wipeDatabaseFiles();
     openDb(); // deliberately NO initVecTable()
-    // Raw INSERT, not upsertNote(): insertChunks() prepares an INSERT against
-    // vec_chunks unconditionally and would throw before the guards are reached.
     // A real row matters — it makes an empty answer prove the guard fired rather
     // than merely that no note matched.
-    getDb()
-      .prepare(
-        'INSERT INTO notes (path, title, tags, content, frontmatter, mtime, hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(
-        'vecless.md',
-        'Vecless Note',
-        '[]',
-        'Indexed without a vector table.',
-        '',
-        1,
-        'h-vecless',
-      );
+    upsertNote({
+      path: 'vecless.md',
+      title: 'Vecless Note',
+      tags: [],
+      content: 'Indexed without a vector table.',
+      mtime: 1,
+      hash: 'h-vecless',
+      chunks: [],
+    });
   });
 
   it('has no vec_chunks table in this state', () => {

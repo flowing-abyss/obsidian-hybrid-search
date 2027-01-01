@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { activeModelName } from '../../src/inference/embedder.js';
 import { config } from '../../src/runtime/config.js';
 import * as storage from '../../src/storage/db.js';
+import { digest } from '../../src/storage/document-text.js';
 import type { IndexLease } from '../../src/storage/index-ownership.js';
 
 export * from '../../src/storage/db.js';
@@ -97,4 +99,12 @@ export function wipeDatabaseFiles(): void {
   if (active) throw new Error('Close the fixture indexing operation before resetting its database');
   storage.closeDb();
   for (const suffix of ['', '-wal', '-shm']) rmSync(config.dbPath + suffix, { force: true });
+}
+
+/** Search fixtures use real, versioned sources in their private vault. */
+export function upsertSearchNote(note: storage.PreparedIndexNote) {
+  const file = path.join(config.vaultPath, note.path);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, note.content);
+  upsertNote({ ...note, hash: digest(note.content) });
 }

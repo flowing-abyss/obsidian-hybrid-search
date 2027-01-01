@@ -1,5 +1,7 @@
 import type { FilterPredicate } from '../contracts/filter-predicate.js';
 import { assertEmbeddingModelCompatible, getDb } from './db.js';
+import { documentText, fragmentText, type FragmentRow } from './document-text.js';
+import { renderMatch } from './snippets.js';
 
 type FtsRow = {
   path: string;
@@ -39,24 +41,21 @@ export function prepareBm25Rows(
   const db = getDb();
   const numTokens = Math.max(10, Math.ceil(snippetLength / 4));
   const filter = filterFragment(predicate);
-  // Widened from the former fixed 5-tuple: the filter params are spliced in before
-  // `limit`, so the bind list is variable-length.
-  const stmt = db.prepare<Array<string | number>, FtsRow>(
-    `
-      SELECT n.path, n.title, n.tags, n.aliases,
-             snippet(notes_fts_bm25, 2, ?, ?, '...', ?) AS snippet,
-             bm25(notes_fts_bm25, 10.0, 5.0, 1.0) AS rank
-      FROM notes_fts_bm25
-      JOIN notes n ON n.id = notes_fts_bm25.rowid
-      WHERE notes_fts_bm25 MATCH ?${filter.clause}
-      ORDER BY rank
-      LIMIT ?
-    `,
-  );
-
-  return (ftsQuery) => {
-    return stmt.all(markStart, markEnd, numTokens, ftsQuery, ...filter.params, limit);
-  };
+  const stmt = db.prepare<Array<string | number>, Omit<FtsRow, 'snippet'>>(`
+    SELECT n.path,n.title,n.tags,n.aliases,bm25(notes_fts_bm25,10.0,5.0,1.0) AS rank
+    FROM notes_fts_bm25 JOIN notes n ON n.id=notes_fts_bm25.rowid
+    WHERE notes_fts_bm25 MATCH ?${filter.clause}
+    ORDER BY rank LIMIT ?
+  `);
+  return (ftsQuery) =>
+    stmt.all(ftsQuery, ...filter.params, limit).map((row) => {
+      const { text } = documentText(db, row.path);
+      const snippet =
+        text === null
+          ? ''
+          : renderMatch(row, text, ftsQuery, markStart, markEnd, numTokens).snippet;
+      return { ...row, snippet };
+    });
 }
 
 export function findExactAliasRows(query: string, limit: number, predicate?: FilterPredicate) {
@@ -112,49 +111,30 @@ export function createFuzzyTitleReader(
   };
 }
 
-export function findSnippetHeading(notePath: string, key: string) {
-  const db = getDb();
-  return db
-    .prepare(
-      `SELECT c.heading_path FROM chunks c
-         JOIN notes n ON n.id = c.note_id
-         WHERE n.path = ? AND instr(c.text, ?) > 0
-           AND c.heading_path IS NOT NULL
-         ORDER BY c.chunk_index LIMIT 1`,
-    )
-    .get(notePath, key) as { heading_path: string } | undefined;
+export function readNoteContent(notePath: string) {
+  const { text } = documentText(getDb(), notePath);
+  return text === null ? undefined : { content: text };
 }
 
-export function readNoteContent(notePath: string): { content: string } | undefined {
-  return getDb().prepare('SELECT content FROM notes WHERE path = ?').get(notePath) as
-    { content: string } | undefined;
+interface ChunkRow extends FragmentRow {
+  chunk_index: number;
+  char_start: number | null;
+  char_end: number | null;
 }
-
 export function readChunksForPaths(uniquePaths: string[]) {
   const db = getDb();
-  const placeholders = uniquePaths.map(() => '?').join(', ');
-
-  return db
+  const placeholders = uniquePaths.map(() => '?').join(',');
+  const rows = db
     .prepare(
-      `SELECT n.path, c.heading_path, c.text, c.chunk_index, c.char_start, c.char_end
-         FROM notes n
-         JOIN chunks c ON c.note_id = n.id
-         WHERE n.path IN (${placeholders})
-         ORDER BY n.path, c.chunk_index`,
+      `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.chunk_index,c.char_start,c.char_end
+ FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path IN (${placeholders})
+ ORDER BY n.path,c.chunk_index`,
     )
-    .all(...uniquePaths) as Array<{
-    path: string;
-    heading_path: string | null;
-    text: string;
-    chunk_index: number;
-    char_start: number | null;
-    char_end: number | null;
-  }>;
-}
-
-export function createNoteContentReader(): (notePath: string) => { content: string } | undefined {
-  const stmt = getDb().prepare('SELECT content FROM notes WHERE path = ?');
-  return (notePath) => stmt.get(notePath) as { content: string } | undefined;
+    .all(...uniquePaths) as ChunkRow[];
+  return rows.flatMap((row) => {
+    const match = fragmentText(db, row);
+    return match ? [{ ...row, text: match.text, heading_path: match.heading }] : [];
+  });
 }
 
 /**
@@ -232,7 +212,7 @@ export function createVectorReader(
           `
       WITH ranked AS (
         SELECT vc.chunk_id, vc.distance,
-               c.note_id, c.chunk_index, c.text AS chunk_text, c.heading_path,
+               c.note_id, c.chunk_index, c.start,c.end,c.heading_ranges,c.heading_path,
                c.char_start, c.char_end,
                n.path, n.title, n.tags, n.aliases,
                ROW_NUMBER() OVER (PARTITION BY c.note_id ORDER BY vc.distance, c.chunk_index) AS row_num
@@ -242,7 +222,7 @@ export function createVectorReader(
         WHERE vc.embedding MATCH ?
           AND k = ?${restrictionSql}
       )
-      SELECT chunk_id, distance, note_id, chunk_index, chunk_text, heading_path,
+      SELECT chunk_id, distance, note_id, chunk_index,start,end,heading_ranges,heading_path,
              char_start, char_end, path, title, tags, aliases
       FROM ranked
       WHERE row_num = 1
@@ -257,7 +237,9 @@ export function createVectorReader(
         distance: number;
         note_id: number;
         chunk_index: number;
-        chunk_text: string;
+        start: number;
+        end: number;
+        heading_ranges: string | null;
         heading_path: string | null;
         char_start: number | null;
         char_end: number | null;
@@ -270,30 +252,34 @@ export function createVectorReader(
   });
 }
 
+export function readFragment(row: FragmentRow) {
+  return fragmentText(getDb(), row);
+}
+
 export function readSnippetContents(uniquePaths: string[]) {
   const db = getDb();
-  const placeholders = uniquePaths.map(() => '?').join(', ');
-  return db
-    .prepare(`SELECT path, title, content FROM notes WHERE path IN (${placeholders})`)
-    .all(...uniquePaths) as Array<{ path: string; title: string | null; content: string | null }>;
+  const rows = db
+    .prepare(`SELECT path,title FROM notes WHERE path IN (${uniquePaths.map(() => '?').join(',')})`)
+    .all(...uniquePaths) as { path: string; title: string }[];
+  return rows.map((row) => {
+    const value = documentText(db, row.path);
+    return { ...row, content: value.text ?? value.excerpt };
+  });
 }
 
 export function readFirstChunkTexts(missingPaths: string[]) {
   const db = getDb();
-  const placeholders = missingPaths.map(() => '?').join(', ');
-  return db
+  const rows = db
     .prepare(
-      `SELECT path, text
-       FROM (
-         SELECT n.path, c.text,
-                ROW_NUMBER() OVER (PARTITION BY n.path ORDER BY c.chunk_index) AS row_num
-         FROM chunks c
-         JOIN notes n ON n.id = c.note_id
-         WHERE n.path IN (${placeholders})
-       )
-       WHERE row_num = 1`,
+      `SELECT n.path,c.start,c.end,c.heading_path,c.heading_ranges
+ FROM notes n JOIN chunks c ON c.id=(SELECT id FROM chunks WHERE note_id=n.id ORDER BY chunk_index LIMIT 1)
+ WHERE n.path IN (${missingPaths.map(() => '?').join(',')})`,
     )
-    .all(...missingPaths) as Array<{ path: string; text: string }>;
+    .all(...missingPaths) as FragmentRow[];
+  return rows.flatMap((row) => {
+    const match = fragmentText(db, row);
+    return match ? [{ path: row.path, text: match.text }] : [];
+  });
 }
 
 // An indexed occurrence can only lead to a stored edge or to the source itself.

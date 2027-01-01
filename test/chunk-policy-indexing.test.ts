@@ -39,18 +39,9 @@ const body = Array.from(
 function write(name = 'note.md', text = body) {
   writeFileSync(path.join(vault, name), text);
 }
+const { readChunksForPaths } = await import('../src/storage/search-queries.js');
 function chunks(name = 'note.md') {
-  return db
-    .getDb()
-    .prepare(
-      'SELECT c.text,c.heading_path,c.char_start,c.char_end FROM chunks c JOIN notes n ON n.id=c.note_id WHERE n.path=? ORDER BY c.chunk_index',
-    )
-    .all(name) as Array<{
-    text: string;
-    heading_path: string;
-    char_start: number;
-    char_end: number;
-  }>;
+  return readChunksForPaths([name]);
 }
 function assertBudget(name: string, size: number) {
   const rows = chunks(name);

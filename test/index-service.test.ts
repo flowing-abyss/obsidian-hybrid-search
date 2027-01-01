@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, it, vi, type MockInstance } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 const vault = mkdtempSync(path.join(tmpdir(), 'ohs-index-service-'));
 process.env.OBSIDIAN_VAULT_PATH = vault;
 class Watcher extends EventEmitter {
@@ -61,7 +62,7 @@ afterEach(async () => {
 });
 afterAll(() => vi.doUnmock('chokidar'));
 function body(): string | undefined {
-  return db.getNoteByPath('note.md')?.content;
+  return db.getNoteByPath('note.md')?.content_hash;
 }
 function write(text: string): void {
   writeFileSync(path.join(vault, 'note.md'), text);
@@ -119,7 +120,7 @@ it('reconciles a source edit during force and publishes only its latest contents
     );
   });
   await service.reindex({ force: true });
-  assert.equal(body(), 'Current content after edit');
+  assert.equal(body(), digest('Current content after edit'));
 });
 it('reconciles deletion during force and supports an empty vault', async () => {
   write('Deleted during inference');
@@ -159,7 +160,7 @@ it('suppresses twenty unchanged failed watcher events, permits explicit retry, a
     db.getDb().exec('DROP TRIGGER reject_note');
     write('New successful content');
     await service.reindex({ path: 'note.md' });
-    assert.equal(body(), 'New successful content');
+    assert.equal(body(), digest('New successful content'));
     assert.equal(db.getStats().failedIndexing, 0);
   } finally {
     stderr.mockRestore();
@@ -211,7 +212,7 @@ it('indexes the latest queued source after both previous attempts changed during
   });
   write('First changing source version.');
   service.start();
-  await vi.waitFor(() => assert.equal(body(), 'Third stable source version.'));
+  await vi.waitFor(() => assert.equal(body(), digest('Third stable source version.')));
   await vi.waitFor(() => assert.equal(getIndexingStatus().isRunning, false));
   assert.equal(embeddings.mock.calls.length - initialCalls, 3);
   assert.equal(db.getStats().failedIndexing, 0);
@@ -381,7 +382,7 @@ it.each(['startup', 'running'] as const)(
     await service.reindex();
     await vi.waitFor(() => assert.equal(db.readIndexOwner().mode, 'background'));
     await vi.waitFor(() => assert.equal(db.getStats().failedIndexing, 0));
-    assert.equal(body(), 'A change after the watcher failed');
+    assert.equal(body(), digest('A change after the watcher failed'));
   },
 );
 
@@ -450,6 +451,6 @@ it('preserves an unknown-model legacy snapshot until an explicit force rebuild s
   );
   await service.reindex({ force: true });
   assert.equal(db.getStoredModel(), 'model-A');
-  assert.equal(body(), 'Replacement searchable body');
+  assert.equal(body(), digest('Replacement searchable body'));
   assert.deepEqual([...db.getChunkEmbeddingsByPath('note.md')[0]!], [0, 1, 0, 0]);
 });

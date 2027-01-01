@@ -165,6 +165,16 @@ export async function prepareDocument(
         : inputContext(embeddedChunks.map(({ chunk }) => chunk));
   }
   assertIndexRun(run);
+  const positions = new Map<string, number>();
+  function headingRanges(chain: string[]): [number, number][] | undefined {
+    if (!chain.some((heading) => heading.length > 128)) return;
+    return chain.map((heading) => {
+      const start = positions.get(heading) ?? content.indexOf(heading);
+      if (start < 0) throw new Error('Heading is outside the projection');
+      positions.set(heading, start);
+      return [start, start + heading.length];
+    });
+  }
   return {
     path: relPath,
     title,
@@ -176,12 +186,14 @@ export async function prepareDocument(
     aliases: doc.aliases,
     frontmatter: doc.frontmatter,
     frontmatterRaw: doc.frontmatterRaw,
+    targets: doc.targets,
     bodyStart: doc.bodyStart,
     parts: projectionParts(doc.projection),
     chunks: embeddedChunks.map(({ chunk, embedding }) => ({
       text: chunk.text,
       embedding,
       headingPath: chunk.headingChain.length > 0 ? chunk.headingChain.join(' > ') : null,
+      headingRanges: headingRanges(chunk.headingChain),
       start: chunk.charStart,
       end: chunk.charEnd,
       ...sourceLocation(doc, chunk.charStart, chunk.charEnd),
