@@ -230,3 +230,28 @@ it('publishes the policy with its snapshot and fences incompatible ordinary writ
   );
   assert.equal(db.getNoteByPath('new.md')?.content, 'new.md');
 });
+
+it('keeps abandoned staging out of main and releases it on connection close', () => {
+  const id = stage.beginRebuild(lease, {
+    modelName: 'next',
+    embeddingDim: 3,
+    metadata: { vaultPath: vault, apiBaseUrl: '', apiModel: '' },
+  });
+  stage.stageRebuildNote(lease, id, note('ephemeral.md'), '', { mtimeMs: 1, size: 6 }, 'none');
+  const persisted = () =>
+    db
+      .getDb()
+      .prepare("SELECT name FROM main.sqlite_schema WHERE name LIKE 'index_rebuild%'")
+      .all();
+  assert.equal(stage.readRebuildNotes(id).length, 1);
+  assert.deepEqual(persisted(), []);
+  db.releaseIndexLease(lease);
+  db.closeDb();
+  db.openDb();
+  assert.ok(db.getNoteByPath('old.md'));
+  assert.deepEqual(persisted(), []);
+  assert.equal(
+    db.getDb().prepare("SELECT name FROM sqlite_temp_schema WHERE name='index_rebuild'").get(),
+    undefined,
+  );
+});
