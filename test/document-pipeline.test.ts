@@ -553,7 +553,8 @@ it('uses the first visible chunk after blank lines for an alias hit', async () =
 it.each([false, true])(
   'locates the complete heading when no vector chunk spans the marked term (filtered=%s)',
   async (filtered) => {
-    const first = '# Files\r\n' + 'Examples for the embedding feature. '.repeat(5);
+    const first =
+      '# Files\r\n' + 'Examples for the embedding feature. '.repeat(5) + '\r\n~~~\r\n# Fake\r\n~~~';
     const gap = filtered ? '%%private%%\r\n' : '';
     const heading = '## Embed search results';
     const raw = first + '\r\n\r\n' + gap + heading + '\r\n![[Search]]';

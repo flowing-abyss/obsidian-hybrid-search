@@ -554,33 +554,18 @@ function snippetChunk(path: string, offset: number) {
 
 function getHeadingPathFromContent(before: string): string | null {
   const headingSlots: (string | null)[] = [null, null, null, null, null, null];
+  // Follow splitBySections even for a section it skipped as too short.
+  let insideCodeFence = false;
   for (const line of before.split('\n')) {
-    const heading = parseMarkdownHeadingLine(line);
-    if (!heading) continue;
-    headingSlots[heading.level - 1] = `${heading.marker} ${heading.text}`;
-    for (let i = heading.level; i < 6; i++) headingSlots[i] = null;
+    if (/^(`{3,}|~{3,})/.test(line)) insideCodeFence = !insideCodeFence;
+    const match = !insideCodeFence ? /^(#{1,6})\s+/.exec(line) : null;
+    if (!match) continue;
+    const level = match[1]!.length;
+    headingSlots[level - 1] = line.trimEnd();
+    for (let i = level; i < 6; i++) headingSlots[i] = null;
   }
   const chain = headingSlots.filter((heading): heading is string => heading !== null);
   return chain.length > 0 ? chain.join(' > ') : null;
-}
-
-function parseMarkdownHeadingLine(
-  line: string,
-): { level: number; marker: string; text: string } | null {
-  const trimmed = line.trim();
-  let level = 0;
-  while (level < 6 && trimmed[level] === '#') level++;
-  if (level === 0 || !isMarkdownWhitespace(trimmed[level] ?? '')) return null;
-
-  let textStart = level + 1;
-  while (textStart < trimmed.length && isMarkdownWhitespace(trimmed[textStart]!)) textStart++;
-  const text = trimmed.slice(textStart);
-  if (!text) return null;
-  return { level, marker: '#'.repeat(level), text };
-}
-
-function isMarkdownWhitespace(char: string): boolean {
-  return char === ' ' || char === '\t' || char === '\r' || char === '\n' || char === '\f';
 }
 
 /**
