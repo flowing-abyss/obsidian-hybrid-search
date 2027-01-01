@@ -245,6 +245,7 @@ it('keeps abandoned staging out of main and releases it on connection close', ()
       .prepare("SELECT name FROM main.sqlite_schema WHERE name LIKE 'index_rebuild%'")
       .all();
   assert.equal(stage.readRebuildNotes(id).length, 1);
+  assert.ok(!('content' in stage.readRebuildNotes(id)[0]!.note));
   assert.deepEqual(persisted(), []);
   db.releaseIndexLease(lease);
   db.closeDb();

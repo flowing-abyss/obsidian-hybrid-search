@@ -134,12 +134,7 @@ export async function rebuildIndex(
       }));
       const resolveReferences = createPreparedReferenceResolver(catalog);
       for (const row of rows)
-        setRebuildReferences(
-          run.lease,
-          id,
-          row.note.path,
-          resolveReferences(row.note, row.frontmatterRaw),
-        );
+        setRebuildReferences(run.lease, id, row.note.path, resolveReferences(row.note));
       const published = await retryIndexWrite(run, () =>
         withIndexMutation(run.lease, () => {
           const finalFiles = scanVault(undefined, run);

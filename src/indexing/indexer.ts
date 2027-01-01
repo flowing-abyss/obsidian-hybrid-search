@@ -423,11 +423,9 @@ export function publishDocument(
 export function createPreparedReferenceResolver(rows: ReturnType<typeof readWikiCatalogRows>) {
   const wiki = createWikilinkResolver(rows);
   let paths: Set<string> | undefined;
-  return (
-    note: Pick<PreparedIndexNote, 'path' | 'content' | 'targets'>,
-    frontmatterRaw: string,
-  ): NoteReferences => {
-    const targets = note.targets ?? markdownTargets(note.content, frontmatterRaw);
+  return (note: Pick<PreparedIndexNote, 'path' | 'targets'>): NoteReferences => {
+    const targets = note.targets;
+    if (!targets) throw new Error('Missing document reference targets');
     const links = wiki(targets.wiki, note.path);
     if (!targets.local.length) return { links, markdownLinks: [], urls: targets.urls };
     paths ??= new Set(rows.map((row) => row.path));
@@ -463,7 +461,7 @@ function resolvePreparedReferences(
   const index = rows.findIndex((row) => row.path === note.path);
   if (index < 0) rows.push(replacement);
   else rows[index] = replacement;
-  return createPreparedReferenceResolver(rows)(note, frontmatterRaw);
+  return createPreparedReferenceResolver(rows)({ ...note, targets });
 }
 
 export async function indexFile(

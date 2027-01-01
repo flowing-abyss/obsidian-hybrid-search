@@ -25,7 +25,7 @@ export function beginRebuild(lease: IndexLease, target: RebuildTarget): string {
     const db = getDb();
     db.exec(`CREATE TEMP TABLE IF NOT EXISTS index_rebuild(run_id TEXT PRIMARY KEY, target_json TEXT NOT NULL);
       CREATE TEMP TABLE IF NOT EXISTS index_rebuild_notes(run_id TEXT NOT NULL REFERENCES index_rebuild(run_id) ON DELETE CASCADE,
-        path TEXT NOT NULL, note_json TEXT NOT NULL, frontmatter_raw TEXT NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL,
+        path TEXT NOT NULL, note_json TEXT NOT NULL, projection TEXT NOT NULL, frontmatter_raw TEXT NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL,
         references_json TEXT, PRIMARY KEY(run_id,path));
       CREATE TEMP TABLE IF NOT EXISTS index_rebuild_chunks(run_id TEXT NOT NULL,path TEXT NOT NULL,ordinal INTEGER NOT NULL,
         chunk_json TEXT NOT NULL,embedding BLOB NOT NULL,PRIMARY KEY(run_id,path,ordinal),
@@ -68,13 +68,14 @@ export function stageRebuildNote(
       }
     }
     db.prepare('DELETE FROM temp.index_rebuild_notes WHERE run_id=? AND path=?').run(id, note.path);
-    const { chunks, ...metadata } = note;
+    const { chunks, content, ...metadata } = note;
     db.prepare(
-      'INSERT INTO temp.index_rebuild_notes(run_id,path,note_json,frontmatter_raw,mtime,size) VALUES(?,?,?,?,?,?)',
+      'INSERT INTO temp.index_rebuild_notes(run_id,path,note_json,projection,frontmatter_raw,mtime,size) VALUES(?,?,?,?,?,?,?)',
     ).run(
       id,
       note.path,
       JSON.stringify({ ...metadata, frontmatter: undefined, frontmatterRaw: undefined }),
+      content,
       frontmatterRaw,
       fingerprint.mtimeMs,
       fingerprint.size,
@@ -93,19 +94,17 @@ export function stageRebuildNote(
 }
 
 export function readRebuildNotes(id: string): Array<{
-  note: Omit<PreparedIndexNote, 'chunks'>;
-  frontmatterRaw: string;
+  note: Omit<PreparedIndexNote, 'chunks' | 'content'>;
   mtime: number;
   size: number;
 }> {
   const rows = getDb()
     .prepare(
-      'SELECT note_json,frontmatter_raw,mtime,size FROM temp.index_rebuild_notes WHERE run_id=? ORDER BY rowid',
+      'SELECT note_json,mtime,size FROM temp.index_rebuild_notes WHERE run_id=? ORDER BY rowid',
     )
-    .all(id) as Array<{ note_json: string; frontmatter_raw: string; mtime: number; size: number }>;
+    .all(id) as Array<{ note_json: string; mtime: number; size: number }>;
   return rows.map((row) => ({
-    note: JSON.parse(row.note_json) as Omit<PreparedIndexNote, 'chunks'>,
-    frontmatterRaw: row.frontmatter_raw,
+    note: JSON.parse(row.note_json) as Omit<PreparedIndexNote, 'chunks' | 'content'>,
     mtime: row.mtime,
     size: row.size,
   }));
@@ -141,7 +140,7 @@ export function publishRebuild(lease: IndexLease, id: string): void {
     if (!targetRow) throw new Error('Rebuild no longer exists');
     function* rows(): Iterable<{ note: PreparedIndexNote; references: NoteReferences }> {
       const metadata = db.prepare(
-        'SELECT rowid,path,note_json,frontmatter_raw,references_json FROM temp.index_rebuild_notes WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT 100',
+        'SELECT rowid,path,note_json,projection,frontmatter_raw,references_json FROM temp.index_rebuild_notes WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT 8',
       );
       const chunks = db.prepare(
         'SELECT chunk_json,embedding FROM temp.index_rebuild_chunks WHERE run_id=? AND path=? ORDER BY ordinal',
@@ -152,6 +151,7 @@ export function publishRebuild(lease: IndexLease, id: string): void {
           rowid: number;
           path: string;
           note_json: string;
+          projection: string;
           frontmatter_raw: string;
           references_json: string | null;
         }>;
@@ -160,6 +160,7 @@ export function publishRebuild(lease: IndexLease, id: string): void {
           after = row.rowid;
           if (!row.references_json) throw new Error('Rebuild references are incomplete');
           const note = JSON.parse(row.note_json) as PreparedIndexNote;
+          note.content = row.projection;
           // JSON cannot preserve YAML dates or non-finite numbers. Use the same
           // parser as ordinary indexing against the staged source block.
           note.frontmatter = extractMarkdownNote(
