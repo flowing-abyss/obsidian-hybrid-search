@@ -326,7 +326,7 @@ export function searchBm25(
           // opening preview as the navigation target.
           const data =
             offset >= 0 || (snippet && !snippet.includes(SNIPPET_MARK_START))
-              ? snippetChunk(row.path, Math.max(0, offset))
+              ? snippetChunk(row.path, offset >= 0 ? offset : snippet.search(/\S/))
               : undefined;
           if (!keepVector) {
             const heading = snippetLength && data?.headingPath ? data.headingPath + '\n' : '';
@@ -544,18 +544,15 @@ function capSnippet(text: string, limit: number, hit: RawResult['hit']): string 
 
 function snippetChunk(path: string, offset: number) {
   const row = readSnippetChunk(path, offset);
-  if (row) return row;
-  const note = readNoteContent(path);
-  if (!note) return;
+  if (!row || 'headingPath' in row) return row;
   return {
-    headingPath: getHeadingPathFromContent(note.content, offset),
-    charStart: null,
-    charEnd: null,
+    headingPath: getHeadingPathFromContent(row.throughLine),
+    charStart: row.charStart,
+    charEnd: row.charEnd,
   };
 }
 
-function getHeadingPathFromContent(content: string, pos: number): string | null {
-  const before = content.slice(0, pos);
+function getHeadingPathFromContent(before: string): string | null {
   const headingSlots: (string | null)[] = [null, null, null, null, null, null];
   for (const line of before.split('\n')) {
     const heading = parseMarkdownHeadingLine(line);

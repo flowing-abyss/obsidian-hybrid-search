@@ -1,6 +1,6 @@
 import type { FilterPredicate } from '../contracts/filter-predicate.js';
 import { assertEmbeddingModelCompatible, getDb } from './db.js';
-import { documentText, fragmentText, type FragmentRow } from './document-text.js';
+import { documentText, fragmentText, projectedLine, type FragmentRow } from './document-text.js';
 import { prepareRead } from './read-statement.js';
 import { renderMatch } from './snippets.js';
 
@@ -164,7 +164,7 @@ export function readSnippetChunk(path: string, offset: number) {
  FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path=? AND c.start<=? AND c.end>?
  ORDER BY c.chunk_index LIMIT 1`,
   ).get(path, offset, offset);
-  if (!row) return;
+  if (!row) return projectedLine(documentText(db, path), offset);
   const headingPath = row.heading_ranges
     ? (fragmentText(db, row)?.heading ?? null)
     : row.heading_path;

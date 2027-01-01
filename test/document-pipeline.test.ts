@@ -531,3 +531,59 @@ it('keeps the last semantic preview at score zero and the first model input acro
     score.mockRestore();
   }
 });
+
+it('uses the first visible chunk after blank lines for an alias hit', async () => {
+  const opening = 'Embedded files display their content inline in a note.';
+  storage.upsertSearchNote({
+    path: 'embed.md',
+    title: 'Embed',
+    aliases: ['Transclusion'],
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content: '\r\n' + opening,
+    chunks: [{ text: opening, embedding: null, charStart: 2, charEnd: 2 + opening.length }],
+  });
+  const [hit] = await search('transclusion', { mode: 'fulltext', anchors: true });
+  const anchor = hit?.previewAnchors?.[0];
+  assert.equal(anchor?.charStart, 2);
+  assert.equal(anchor?.charEnd, 2 + opening.length);
+});
+
+it.each([false, true])(
+  'locates the complete heading when no vector chunk spans the marked term (filtered=%s)',
+  async (filtered) => {
+    const first = '# Files\r\n' + 'Examples for the embedding feature. '.repeat(5);
+    const gap = filtered ? '%%private%%\r\n' : '';
+    const heading = '## Embed search results';
+    const raw = first + '\r\n\r\n' + gap + heading + '\r\n![[Search]]';
+    const name = 'short.md';
+    writeFileSync(path.join(vault, name), raw);
+    const text = raw.replace('%%private%%', ' ');
+    const start = raw.indexOf('%%private%%');
+    storage.upsertNote({
+      path: name,
+      title: 'Files',
+      tags: [],
+      mtime: 1,
+      content: text,
+      hash: (await import('../src/storage/document-text.js')).digest(raw),
+      parts: filtered ? [[0, start], ' ', [start + '%%private%%'.length, raw.length]] : undefined,
+      chunks: [
+        {
+          text: first,
+          embedding: null,
+          headingPath: '# Files',
+          charStart: 0,
+          charEnd: first.length,
+        },
+      ],
+    });
+    const [hit] = await search('search', { mode: 'fulltext', anchors: true });
+    const anchor = hit?.previewAnchors?.[0];
+    assert.equal(anchor?.headingPath, '# Files > ' + heading);
+    assert.equal(anchor?.charStart, raw.indexOf(heading));
+    assert.equal(anchor?.charEnd, raw.indexOf(heading) + heading.length);
+    assert.ok(!JSON.stringify(hit).includes('private'));
+  },
+);

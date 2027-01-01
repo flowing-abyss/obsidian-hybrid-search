@@ -43,6 +43,7 @@ interface Snapshot {
   excerpt: string;
 }
 interface Projection {
+  parts: string | null;
   hash: string;
   text: string | null;
   excerpt: string;
@@ -124,7 +125,7 @@ export function documentText(db: DB, path: string): Projection {
     db,
     'SELECT hash,content_hash,body_start,parts,excerpt FROM notes WHERE path=?',
   ).get(path);
-  if (!row) return { text: null, excerpt: '', hash: '' };
+  if (!row) return { text: null, excerpt: '', hash: '', parts: null };
   let text: string | null = null;
   try {
     const fingerprint = reads.files.fingerprint(path);
@@ -142,9 +143,35 @@ export function documentText(db: DB, path: string): Projection {
     // The published hit is still valid, but no current bytes may be attributed to it.
     reads.dependencies.set(path, '');
   }
-  const value = { text, excerpt: row.excerpt, hash: row.content_hash };
+  const value = { text, excerpt: row.excerpt, hash: row.content_hash, parts: row.parts };
   reads.cache.set(path, value);
   return value;
+}
+
+// Short Markdown sections may be present in FTS but absent from chunks.
+// Anchor the matching line, restricted to the visible span containing the
+// token. A synthetic separator can never be a source position.
+export function projectedLine({ text, parts }: Projection, offset: number) {
+  if (text === null || offset < 0 || offset >= text.length) return;
+  const start = text.lastIndexOf('\n', offset - 1) + 1;
+  const next = text.indexOf('\n', offset);
+  let end = next < 0 ? text.length : next;
+  if (text[end - 1] === '\r') end--;
+  const throughLine = text.slice(0, end);
+  if (!parts) return { throughLine, charStart: start, charEnd: end };
+  let at = 0;
+  for (const part of JSON.parse(parts) as SourcePart[]) {
+    const length = typeof part === 'string' ? part.length : part[1] - part[0];
+    if (offset < at + length) {
+      if (typeof part === 'string') return;
+      return {
+        throughLine,
+        charStart: part[0] + Math.max(0, start - at),
+        charEnd: part[0] + Math.min(length, end - at),
+      };
+    }
+    at += length;
+  }
 }
 
 export interface FragmentRow {
