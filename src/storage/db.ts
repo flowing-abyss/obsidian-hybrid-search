@@ -615,6 +615,8 @@ function initializeIndex(db: DB): void {
 }
 
 function replaceLegacySchema(db: DB): void {
+  // Zero ordinary pages freed by this transition, including old JSON staging.
+  db.pragma('main.secure_delete = ON');
   // The writer's prepared rows have the same names in temp. Drop only the
   // legacy main tables, keeping the lease, settings, and activity history.
   db.exec(`

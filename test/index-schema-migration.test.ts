@@ -438,3 +438,19 @@ it.each(['background', 'foreground'] as const)(
     }
   },
 );
+
+it('scrubs active legacy bodies and abandoned rebuild rows before freeing their pages', () => {
+  const marker = 'legacy document with intermittent punctuation: '.repeat(400);
+  const db = rawConnection();
+  db.prepare('UPDATE notes SET content=?').run(marker);
+  db.prepare('UPDATE index_rebuild_notes SET note_json=?').run(JSON.stringify({ content: marker }));
+  db.close();
+  const contains = () => readFileSync(dbPath).includes(marker.slice(0, 800));
+  assert.ok(contains());
+  storage.openDb({ rebuild: true });
+  const writer = claimWriter();
+  rebuild.publishRebuild(writer, stageOriginal(writer));
+  storage.releaseIndexLease(writer);
+  storage.closeDb();
+  assert.ok(!contains());
+});

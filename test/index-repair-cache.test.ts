@@ -21,11 +21,11 @@ beforeEach(() => {
   db.initVecTable(4);
   bumpIndexVersion();
   for (const name of ['a.md', 'b.md'])
-    db.upsertNote({
+    db.upsertSearchNote({
       path: name,
       title: name,
       tags: ['seed'],
-      content: name === 'a.md' ? 'See [[b]]' : 'Body',
+      content: name === 'a.md' ? 'See [[b]] [b](b.md) https://example.com' : 'Body',
       mtime: 1,
       hash: name,
       chunks: [],
