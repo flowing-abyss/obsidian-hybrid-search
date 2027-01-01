@@ -178,39 +178,28 @@ export function readSnippetChunk(path: string, key: string) {
   return found;
 }
 
-/**
- * Hard ceiling sqlite-vec enforces on a KNN `k`. Exceeding it throws
- * "k value in knn query too large", which the catch below used to swallow into an
- * empty result — so any search with limit > 819 (k = limit * 5) silently returned
- * nothing, on every vault regardless of size. Clamp instead: k = 4096 already
- * over-fetches far past any sane result count, and the outer LIMIT does the trimming.
- */
+// sqlite-vec caps the number of nearest chunks, not the number of documents.
 const VEC_MAX_K = 4096;
 
+type VectorHit = { chunk_id: number; distance: number; note_id: number; chunk_index: number };
+
+type VectorMetadata = FragmentRow & {
+  char_start: number | null;
+  char_end: number | null;
+  title: string;
+  tags: string;
+  aliases: string | null;
+};
+
 export function createVectorReader(
-  queryEmbedding: Float32Array,
+  queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
   limit: number,
   predicate?: FilterPredicate,
   excludeLinkedFrom?: string,
 ) {
-  // ── The vector arm's restriction form is the OPPOSITE of the FTS arms', and the
-  // wrong one fails SILENTLY. sqlite-vec pre-filters a KNN ONLY when the restriction
-  // is on its primary key as `vc.chunk_id IN (subquery)`. The correlated
-  // `EXISTS (… WHERE nt.note_id = n.id …)` form — exactly what searchBm25 and
-  // searchFuzzyTitle correctly use — compiles to a POST-filter here: k is taken first
-  // and the restriction then throws the survivors away, so a narrow filter returns 0
-  // rows instead of `limit`. Measured. Do NOT "harmonize" these two forms.
-  // sqlite-vec applies a KNN restriction BEFORE taking k only when it is expressed
-  // positively on the primary key, as `vc.chunk_id IN (subquery)`. `NOT IN` is NOT
-  // recognized by that optimization: k is taken first and the exclusion then discards
-  // the survivors, so a source note whose links fill the top-k returns nothing.
-  // Measured. Everything therefore collapses into ONE positive `IN`, with the
-  // exclusion carried inside it as a `NOT IN` over note ids — cheap there, because by
-  // that point we are already inside a plain SQL subquery rather than the KNN itself.
-  //
-  // Do not "harmonize" this with the correlated EXISTS the FTS arms use: that form
-  // compiles to a post-filter here and silently returns zero rows.
+  // sqlite-vec only pre-filters MATCH through a positive IN on its primary key.
+  // Keep the predicate and all exclusions inside that one subquery.
   const conditions: string[] = [];
   const extraParams: Array<string | number> = [];
 
@@ -227,7 +216,7 @@ export function createVectorReader(
     // hub note). A bound parameter list is impossible — hub notes can have thousands
     // of links and such a list cannot be batched inside a single k-limited KNN.
     conditions.push(
-      `c2.note_id NOT IN (
+      `n2.id NOT IN (
              SELECT n4.id FROM notes n4 WHERE n4.path = ?
              UNION
              SELECT n5.id FROM notes n5 JOIN links l ON l.to_path = n5.path WHERE l.from_path = ?)`,
@@ -235,61 +224,103 @@ export function createVectorReader(
     extraParams.push(excludeLinkedFrom, excludeLinkedFrom);
   }
 
-  const restrictions =
-    conditions.length === 0
-      ? []
-      : [
-          `vc.chunk_id IN (SELECT c2.id FROM chunks c2 JOIN notes n2 ON n2.id = c2.note_id WHERE ${conditions.join(' AND ')})`,
-        ];
-
-  const restrictionSql = restrictions.map((r) => `\n          AND ${r}`).join('');
-
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  // Evaluate tag/link predicates once per note before walking its chunk index.
+  const eligible = `FROM notes n2 CROSS JOIN chunks c2 ON c2.note_id = n2.id`;
+  const restriction = where ? `AND vc.chunk_id IN (SELECT c2.id ${eligible} ${where})` : '';
   const db = getDb();
+
+  // A full window with too few documents or a tie at the cutoff cannot certify
+  // the top documents. Rank all eligible chunks in SQLite for that source only.
+  function exact(query: Float32Array) {
+    return db
+      .prepare(
+        `
+      WITH distances AS MATERIALIZED (
+        SELECT c2.id AS chunk_id, c2.note_id, c2.chunk_index,
+               vec_distance_l2(vc.embedding, ?) AS distance
+        ${eligible} JOIN vec_chunks vc ON vc.chunk_id = c2.id ${where}
+      ), ranked AS (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY distance, chunk_index) AS rn
+        FROM distances
+      )
+      SELECT chunk_id, distance, note_id, chunk_index FROM ranked WHERE rn = 1
+      ORDER BY distance, chunk_index, note_id LIMIT ?
+    `,
+      )
+      .all(query, ...extraParams, limit) as VectorHit[];
+  }
+
   return db.transaction(() => {
     assertEmbeddingModelCompatible(modelName);
-    return (
-      db
+    const queries = queryEmbedding instanceof Float32Array ? [queryEmbedding] : queryEmbedding;
+    const k = Math.min(limit * 5, VEC_MAX_K);
+    // Share SQLite's eligible-id list across source vectors. Bound both the
+    // number of bindings and the intermediate rows crossing into JS.
+    const batchSize = Math.min(64, Math.floor(VEC_MAX_K / k));
+    const winners = new Map<number, VectorHit>();
+    let eligibleCount: number | undefined;
+    for (let offset = 0; offset < queries.length; offset += batchSize) {
+      const batch = queries.slice(offset, offset + batchSize);
+      const values = batch.map((_, i) => `(${i}, ?)`).join(',');
+      type Candidate = VectorHit & { i: number; hits: number; cutoff: number };
+      const rows = db
         .prepare(
           `
-      WITH ranked AS (
-        SELECT vc.chunk_id, vc.distance,
-               c.note_id, c.chunk_index, c.start,c.end,c.heading_ranges,c.heading_path,
-               c.char_start, c.char_end,
-               n.path, n.title, n.tags, n.aliases,
-               ROW_NUMBER() OVER (PARTITION BY c.note_id ORDER BY vc.distance, c.chunk_index) AS row_num
-        FROM vec_chunks AS vc
-        JOIN chunks c ON c.id = vc.chunk_id
-        JOIN notes n ON n.id = c.note_id
-        WHERE vc.embedding MATCH ?
-          AND k = ?${restrictionSql}
-      )
-      SELECT chunk_id, distance, note_id, chunk_index,start,end,heading_ranges,heading_path,
-             char_start, char_end, path, title, tags, aliases
-      FROM ranked
-      WHERE row_num = 1
-      ORDER BY distance, chunk_index
-      LIMIT ?
-    `,
+        WITH input(i, q) AS (VALUES ${values}),
+        ranked AS (
+          SELECT input.i, vc.chunk_id, vc.distance, c.note_id, c.chunk_index,
+                 count(*) OVER source AS hits, max(vc.distance) OVER source AS cutoff,
+                 row_number() OVER (PARTITION BY input.i, c.note_id ORDER BY vc.distance, c.chunk_index) AS rn
+          FROM input CROSS JOIN vec_chunks vc JOIN chunks c ON c.id = vc.chunk_id
+          WHERE vc.embedding MATCH input.q AND k = ? ${restriction}
+          WINDOW source AS (PARTITION BY input.i)
+        ), docs AS (
+          SELECT *, row_number() OVER (PARTITION BY i ORDER BY distance, chunk_index, note_id) AS position
+          FROM ranked WHERE rn = 1
         )
-        // `k` is validated by sqlite-vec BEFORE the pre-filter runs, so the VEC_MAX_K
-        // clamp stays regardless of how narrow the restriction is.
-        .all(queryEmbedding, Math.min(limit * 5, VEC_MAX_K), ...extraParams, limit) as Array<{
-        chunk_id: number;
-        distance: number;
-        note_id: number;
-        chunk_index: number;
-        start: number;
-        end: number;
-        heading_ranges: string | null;
-        heading_path: string | null;
-        char_start: number | null;
-        char_end: number | null;
-        path: string;
-        title: string;
-        tags: string;
-        aliases: string | null;
-      }>
-    );
+        SELECT * FROM docs WHERE position <= ? ORDER BY i, position
+      `,
+        )
+        .all(...batch, k, ...extraParams, limit) as Candidate[];
+      const pools = batch.map((): Candidate[] => []);
+      for (const row of rows) pools[row.i]!.push(row);
+      for (const [i, pool] of pools.entries()) {
+        const last = pool.at(-1);
+        // A narrow filter can admit fewer documents than requested. Once
+        // every eligible note is represented, only a boundary tie can matter.
+        if (last?.hits === k && pool.length < limit) {
+          eligibleCount ??= db
+            .prepare(`SELECT count(*) FROM notes n2 ${where}`)
+            .pluck()
+            .get(...extraParams) as number;
+        }
+        const incomplete =
+          last?.hits === k &&
+          (pool.length < Math.min(limit, eligibleCount ?? limit) || last.distance === last.cutoff);
+        const best = incomplete ? exact(batch[i]!) : pool;
+        for (const hit of best) {
+          const previous = winners.get(hit.note_id);
+          if (!previous || hit.distance < previous.distance) winners.set(hit.note_id, hit);
+        }
+      }
+    }
+
+    const metadata = db.prepare(`
+      SELECT c.start, c.end, c.heading_ranges, c.heading_path, c.char_start, c.char_end,
+             n.path, n.title, n.tags, n.aliases
+      FROM chunks c JOIN notes n ON n.id = c.note_id WHERE c.id = ?
+    `);
+    return [...winners.values()]
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, limit)
+      .map(({ chunk_id, distance, note_id, chunk_index }) => ({
+        chunk_id,
+        distance,
+        note_id,
+        chunk_index,
+        ...(metadata.get(chunk_id) as VectorMetadata),
+      }));
   });
 }
 

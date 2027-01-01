@@ -557,7 +557,7 @@ function isMarkdownWhitespace(char: string): boolean {
  *   the "already known" set for a similarity lookup.
  */
 function searchVector(
-  queryEmbedding: Float32Array,
+  queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
   limit: number,
   predicate?: FilterPredicate,
@@ -1559,18 +1559,7 @@ async function searchSimilar(
   const source = await getSimilaritySource(normalizedPath);
   if (!source) return [];
 
-  // Run vector search per source chunk, deduplicate by path keeping the max score
-  const allResults = source.embeddings.flatMap((f32) =>
-    searchVector(f32, source.modelName, limit, predicate, normalizedPath),
-  );
-
-  const byPath = new Map<string, RawResult>();
-  for (const r of allResults) {
-    const existing = byPath.get(r.path);
-    if (!existing || r.score > existing.score) byPath.set(r.path, r);
-  }
-
-  return [...byPath.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+  return searchVector(source.embeddings, source.modelName, limit, predicate, normalizedPath);
 }
 
 function extractOriginalBody(raw: string, notePath: string): string {
