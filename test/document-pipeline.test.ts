@@ -237,3 +237,33 @@ it('publishes, retrieves and replaces paged sources, keeping the last edition on
   assert.equal(find('uniquetwo')[0]?.location?.page, 2);
   assert.deepEqual(find('uniqueone'), []);
 });
+
+it('opens only final hybrid hits after fusion when no reranking is requested', async () => {
+  const fs = (await import('node:fs')).default;
+  await storage.withTestIndexRun(async (run) => {
+    for (let i = 0; i < 24; i++) {
+      const file = path.join(vault, `candidate-${i}.md`);
+      writeFileSync(file, 'fusionneedle and text for ' + i);
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+    }
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  const reads = vi.spyOn(fs, 'readFileSync');
+  try {
+    const results = await search('fusionneedle', { limit: 2, anchors: true });
+    assert.equal(results.length, 2);
+    assert.ok(
+      results.every((row) => row.snippet.includes('fusionneedle') && row.previewAnchors?.length),
+    );
+    assert.deepEqual(
+      reads.mock.calls
+        .map(([file]) => path.basename(String(file)))
+        .filter((name) => name.endsWith('.md'))
+        .sort((a, b) => a.localeCompare(b)),
+      results.map((row) => row.path).sort((a, b) => a.localeCompare(b)),
+    );
+  } finally {
+    reads.mockRestore();
+    query.mockRestore();
+  }
+});

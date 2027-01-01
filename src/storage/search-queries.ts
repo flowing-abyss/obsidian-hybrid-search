@@ -9,13 +9,11 @@ export interface PageMatch {
   fragment: string;
 }
 type FtsRow = {
-  location?: PageMatch;
-
+  paged: number;
   path: string;
   title: string;
   tags: string;
   aliases: string | null;
-  snippet: string;
   rank: number;
 };
 
@@ -44,32 +42,34 @@ export function prepareBm25Rows(
   markStart: string,
   markEnd: string,
   predicate?: FilterPredicate,
-): (ftsQuery: string) => FtsRow[] {
+) {
   const db = getDb();
   const numTokens = Math.max(10, Math.ceil(snippetLength / 4));
   const filter = filterFragment(predicate);
-  const stmt = db.prepare<Array<string | number>, Omit<FtsRow, 'snippet'> & { paged: number }>(`
+  const stmt = db.prepare<Array<string | number>, FtsRow>(`
     SELECT n.path,n.title,n.tags,n.aliases,EXISTS(SELECT 1 FROM chunks c WHERE c.note_id=n.id AND c.page IS NOT NULL) AS paged,bm25(notes_fts_bm25,10.0,5.0,1.0) AS rank
     FROM notes_fts_bm25 JOIN notes n ON n.id=notes_fts_bm25.rowid
     WHERE notes_fts_bm25 MATCH ?${filter.clause}
     ORDER BY rank LIMIT ?
   `);
-  return (ftsQuery) =>
-    stmt.all(ftsQuery, ...filter.params, limit).map((row) => {
-      const { text } = documentText(db, row.path);
-      if (text === null) return { ...row, snippet: '' };
-      const { snippet, offset } = renderMatch(
-        row,
-        text,
-        ftsQuery,
-        markStart,
-        markEnd,
-        numTokens,
-        row.paged === 1,
-      );
-      const location = offset < 0 ? undefined : locatePage(row.path, text, offset);
-      return { ...row, snippet, location };
-    });
+  return (ftsQuery: string) =>
+    stmt.all(ftsQuery, ...filter.params, limit).map((row) => ({
+      ...row,
+      render: () => {
+        const { text } = documentText(db, row.path);
+        if (text === null) return { snippet: '', location: undefined };
+        const { snippet, offset } = renderMatch(
+          row,
+          text,
+          ftsQuery,
+          markStart,
+          markEnd,
+          numTokens,
+          row.paged === 1,
+        );
+        return { snippet, location: offset < 0 ? undefined : locatePage(row.path, text, offset) };
+      },
+    }));
 }
 
 function locatePage(path: string, text: string, offset: number): PageMatch | undefined {
@@ -151,20 +151,30 @@ interface ChunkRow extends FragmentRow {
   char_start: number | null;
   char_end: number | null;
 }
-export function readChunksForPaths(uniquePaths: string[]) {
+// Keys and offsets are UTF-16. SQLite substr() counts code points instead.
+// Preserve the first heading match and the last unheaded match in source order.
+export function readSnippetChunk(path: string, key: string) {
   const db = getDb();
-  const placeholders = uniquePaths.map(() => '?').join(',');
+  const { text } = documentText(db, path);
+  const pos = text?.indexOf(key) ?? -1;
+  if (pos < 0 || !text) return;
   const rows = db
     .prepare(
       `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.chunk_index,c.char_start,c.char_end
- FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path IN (${placeholders})
- ORDER BY n.path,c.chunk_index`,
+ FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path=? AND c.end>=?
+ ORDER BY c.chunk_index`,
     )
-    .all(...uniquePaths) as ChunkRow[];
-  return rows.flatMap((row) => {
-    const match = fragmentText(db, row);
-    return match ? [{ ...row, text: match.text, heading_path: match.heading }] : [];
-  });
+    .iterate(path, pos + key.length) as Iterable<ChunkRow>;
+  let found;
+  for (const row of rows) {
+    if (!text.slice(row.start, row.end).includes(key)) continue;
+    const headingPath = row.heading_ranges
+      ? (fragmentText(db, row)?.heading ?? null)
+      : row.heading_path;
+    found = { headingPath, charStart: row.char_start, charEnd: row.char_end };
+    if (headingPath) break;
+  }
+  return found;
 }
 
 /**

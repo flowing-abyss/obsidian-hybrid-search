@@ -39,9 +39,16 @@ const body = Array.from(
 function write(name = 'note.md', text = body) {
   writeFileSync(path.join(vault, name), text);
 }
-const { readChunksForPaths } = await import('../src/storage/search-queries.js');
+const { readFragment } = await import('../src/storage/search-queries.js');
+const { withDocumentReads } = await import('../src/storage/document-text.js');
 function chunks(name = 'note.md') {
-  return readChunksForPaths([name]);
+  const rows = db
+    .getDb()
+    .prepare(
+      'SELECT n.path,c.start,c.end,c.heading_path,c.heading_ranges,c.char_start,c.char_end FROM chunks c JOIN notes n ON n.id=c.note_id WHERE n.path=? ORDER BY c.chunk_index',
+    )
+    .all(name) as (Parameters<typeof readFragment>[0] & { char_start: number; char_end: number })[];
+  return withDocumentReads(() => rows.map((row) => ({ ...row, text: readFragment(row)!.text })));
 }
 function assertBudget(name: string, size: number) {
   const rows = chunks(name);
