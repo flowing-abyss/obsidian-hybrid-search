@@ -1317,9 +1317,10 @@ export function getOutgoingLinksForPaths(paths: string[]): Map<string, string[]>
 
   const db = getDb();
   const placeholders = paths.map(() => '?').join(', ');
-  const outgoing = db
-    .prepare(`SELECT from_path, to_path FROM links WHERE from_path IN (${placeholders})`)
-    .all(...paths) as { from_path: string; to_path: string }[];
+  const outgoing = prepareRead(
+    db,
+    `SELECT from_path, to_path FROM links WHERE from_path IN (${placeholders})`,
+  ).all(...paths) as { from_path: string; to_path: string }[];
 
   const links = new Map<string, string[]>();
   for (const path of paths) links.set(path, []);
@@ -1334,9 +1335,10 @@ export function getBacklinksForPaths(paths: string[]): Map<string, string[]> {
 
   const db = getDb();
   const placeholders = paths.map(() => '?').join(', ');
-  const incoming = db
-    .prepare(`SELECT from_path, to_path FROM links WHERE to_path IN (${placeholders})`)
-    .all(...paths) as { from_path: string; to_path: string }[];
+  const incoming = prepareRead(
+    db,
+    `SELECT from_path, to_path FROM links WHERE to_path IN (${placeholders})`,
+  ).all(...paths) as { from_path: string; to_path: string }[];
 
   const backlinks = new Map<string, string[]>();
   for (const path of paths) backlinks.set(path, []);
@@ -1434,20 +1436,18 @@ export function getMarkdownLinksForPaths(paths: string[]): {
 
   const db = getDb();
   const placeholders = paths.map(() => '?').join(', ');
-  const outgoing = db
-    .prepare(
-      `SELECT from_path, to_path FROM markdown_links WHERE from_path IN (${placeholders}) ORDER BY from_path ASC, to_path ASC`,
-    )
-    .all(...paths) as { from_path: string; to_path: string }[];
+  const outgoing = prepareRead(
+    db,
+    `SELECT from_path, to_path FROM markdown_links WHERE from_path IN (${placeholders}) ORDER BY from_path ASC, to_path ASC`,
+  ).all(...paths) as { from_path: string; to_path: string }[];
   for (const { from_path, to_path } of outgoing) {
     links.get(from_path)!.push(to_path);
   }
 
-  const incoming = db
-    .prepare(
-      `SELECT from_path, to_path FROM markdown_links WHERE to_path IN (${placeholders}) ORDER BY to_path ASC, from_path ASC`,
-    )
-    .all(...paths) as { from_path: string; to_path: string }[];
+  const incoming = prepareRead(
+    db,
+    `SELECT from_path, to_path FROM markdown_links WHERE to_path IN (${placeholders}) ORDER BY to_path ASC, from_path ASC`,
+  ).all(...paths) as { from_path: string; to_path: string }[];
   for (const { from_path, to_path } of incoming) {
     backlinks.get(to_path)!.push(from_path);
   }
@@ -1462,11 +1462,10 @@ export function getUrlsForPaths(paths: string[]): Map<string, string[]> {
 
   const db = getDb();
   const placeholders = paths.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT from_path, url FROM note_urls WHERE from_path IN (${placeholders}) ORDER BY from_path ASC, position ASC, url ASC`,
-    )
-    .all(...paths) as { from_path: string; url: string }[];
+  const rows = prepareRead(
+    db,
+    `SELECT from_path, url FROM note_urls WHERE from_path IN (${placeholders}) ORDER BY from_path ASC, position ASC, url ASC`,
+  ).all(...paths) as { from_path: string; url: string }[];
   for (const { from_path, url } of rows) {
     urls.get(from_path)!.push(url);
   }

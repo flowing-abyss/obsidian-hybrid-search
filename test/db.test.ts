@@ -1409,6 +1409,36 @@ describe('actual DB ignore defaults', () => {
 // ─── Markdown links and URLs ─────────────────────────────────────────────────
 
 describe('markdown link and URL storage', () => {
+  it('rebinds graph lookups across equal-sized batches and a reopened index', () => {
+    wipeDatabaseFiles();
+    openDb();
+    initVecTable(4);
+    const paths = ["cafe\u0301'1.md", 'вторая.md'] as const;
+    const lookup = (source: string, target?: string) => {
+      for (const read of [getLinksForPaths, getMarkdownLinksForPaths]) {
+        const { links, backlinks } = read([source]);
+        assert.deepEqual(links.get(source), target ? [target] : []);
+        assert.deepEqual(backlinks.get(source), target ? [target] : []);
+      }
+      assert.deepEqual(
+        getUrlsForPaths([source]).get(source),
+        target ? ['https://example.org/' + target] : [],
+      );
+    };
+    for (const source of paths) {
+      const target = paths.find((p) => p !== source)!;
+      upsertLinks(source, [target]);
+      upsertMarkdownLinks(source, [target]);
+      upsertNoteUrls(source, ['https://example.org/' + target]);
+    }
+    lookup(paths[0], paths[1]);
+    lookup(paths[1], paths[0]);
+    wipeDatabaseFiles();
+    openDb();
+    initVecTable(4);
+    lookup(paths[0]);
+  });
+
   it('replaces and reads markdown links with backlinks', () => {
     wipeDatabaseFiles();
     openDb();

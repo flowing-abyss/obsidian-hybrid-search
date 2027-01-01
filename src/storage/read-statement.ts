@@ -16,5 +16,5 @@ export function prepareRead<Row = unknown>(db: Database.Database, sql: string) {
     if (batch.size >= 24) batch.clear();
     batch.set(sql, read);
   }
-  return read as Database.Statement<unknown[], Row>;
+  return read as Pick<Database.Statement<unknown[], Row>, 'get' | 'all' | 'iterate'>;
 }
