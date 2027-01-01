@@ -97,7 +97,7 @@
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
-    "@huggingface/transformers": "^4.3.2"
+    "@huggingface/transformers": "^4.4.0"
   },
   "devDependencies": {
     "@colbymchenry/codegraph": "1.6.2",
