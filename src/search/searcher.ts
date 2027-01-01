@@ -164,6 +164,7 @@ interface RawResult {
   aliases?: string | null;
   snippet: string;
   score: number;
+  hit?: { heading: number; start: number; end: number; offset: number };
   chunkText?: string; // best chunk text for reranker input
   scores: {
     semantic?: number;
@@ -218,7 +219,7 @@ function toSearchResult(r: RawResult): SearchResult {
   if (r.scores.semantic != null) matchedBy.push('semantic');
   if (r.scores.bm25 != null) matchedBy.push('bm25');
   if (r.scores.fuzzy_title != null) matchedBy.push('title');
-  const { chunkText: _chunkText, location: _location, ...rest } = r;
+  const { hit: _hit, chunkText: _chunkText, location: _location, ...rest } = r;
   return {
     ...rest,
     tags,
@@ -314,13 +315,26 @@ export function searchBm25(
         scores: { bm25: score },
         loadLexical: (result) => {
           if ((!snippetLength || result.scores.semantic) && !buildAnchors) return;
-          const { snippet, location } = row.render();
+          const { snippet, location, offset } = row.render();
           if (location) result.location = location;
           const clean = stripSnippetMarkers(snippet, SNIPPET_MARK_START, SNIPPET_MARK_END);
-          const data = snippetChunk(row.path, clean);
-          if (!result.scores.semantic)
-            result.snippet =
-              snippetLength && data?.headingPath ? data.headingPath + '\n' + clean : clean;
+          // A title or alias hit has no marked body token. Keep its verified
+          // opening preview as the navigation target.
+          const data = snippet ? snippetChunk(row.path, Math.max(0, offset)) : undefined;
+          if (!result.scores.semantic) {
+            const heading = snippetLength && data?.headingPath ? data.headingPath + '\n' : '';
+            result.snippet = heading + clean;
+            // Keep the full original input for the reranker. The display cap is
+            // applied only after ranking and must not hide a late match.
+            const end = snippet.indexOf(SNIPPET_MARK_END);
+            if (end > 0)
+              result.hit = {
+                heading: heading.length,
+                start: snippet.indexOf(SNIPPET_MARK_START),
+                end: end - SNIPPET_MARK_START.length,
+                offset,
+              };
+          }
           if (buildAnchors && data) {
             result.bm25Anchor = {
               kind: 'bm25',
@@ -499,28 +513,32 @@ function formatChunkSnippet(
   return `${headingPath}\n${continuationPrefix}${body}`;
 }
 
-function snippetChunk(path: string, snippet: string) {
-  const clean = snippet
-    .replace(/^\.\.\./, '')
-    .replace(/\.\.\.$/, '')
-    .trim();
-  if (clean.length < 15) return;
-  const key = clean.slice(0, 60);
-  const row = readSnippetChunk(path, key);
+function capSnippet(text: string, limit: number, hit: RawResult['hit']): string {
+  if (!limit) return '';
+  if (hit && hit.heading + hit.end > limit) {
+    const length = hit.end - hit.start;
+    const keep = hit.heading + length <= limit ? hit.heading : 0;
+    let from =
+      hit.heading + Math.max(0, hit.start - Math.floor(Math.max(0, limit - keep - length) / 2));
+    if (from && text.codePointAt(from - 1)! > 0xffff) from++;
+    text = text.slice(0, keep) + text.slice(from);
+  }
+  return text.slice(0, text.codePointAt(limit - 1)! > 0xffff ? limit - 1 : limit);
+}
+
+function snippetChunk(path: string, offset: number) {
+  const row = readSnippetChunk(path, offset);
   if (row) return row;
   const note = readNoteContent(path);
-  if (!note?.content.includes(key)) return;
+  if (!note) return;
   return {
-    headingPath: getHeadingPathFromContent(note.content, key),
+    headingPath: getHeadingPathFromContent(note.content, offset),
     charStart: null,
     charEnd: null,
   };
 }
 
-function getHeadingPathFromContent(content: string, key: string): string | null {
-  const pos = content.indexOf(key);
-  if (pos === -1) return null;
-
+function getHeadingPathFromContent(content: string, pos: number): string | null {
   const before = content.slice(0, pos);
   const headingSlots: (string | null)[] = [null, null, null, null, null, null];
   for (const line of before.split('\n')) {
@@ -632,13 +650,17 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
         // Merge score details, prefer semantic snippet
         if (result.scores.semantic !== undefined) {
           existing.result.snippet = result.snippet;
+          delete existing.result.hit;
           existing.result.scores.semantic = result.scores.semantic;
           if (result.semanticAnchor) existing.result.semanticAnchor = result.semanticAnchor;
         }
         if (result.scores.bm25 !== undefined) {
           if (result.loadLexical) existing.result.loadLexical = result.loadLexical;
           existing.result.scores.bm25 = result.scores.bm25;
-          if (!existing.result.scores.semantic) existing.result.snippet = result.snippet;
+          if (!existing.result.scores.semantic) {
+            existing.result.snippet = result.snippet;
+            existing.result.hit = result.hit;
+          }
           if (result.bm25Anchor) existing.result.bm25Anchor = result.bm25Anchor;
         }
         if (result.scores.fuzzy_title !== undefined) {
@@ -1284,7 +1306,11 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     const fallbackSnippets = getSnippetFallbacks(
       paths.filter((path, index) => {
         const raw = filteredResults[index];
-        return raw ? !raw.snippet || raw.snippet.length < snippetLength : false;
+        return (
+          raw &&
+          raw.snippet.length < snippetLength &&
+          (!raw.hit || raw.hit.offset + raw.hit.end - raw.hit.start <= snippetLength)
+        );
       }),
       snippetLength,
     );
@@ -1295,7 +1321,8 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
         const fallback = fallbackSnippets.get(sr.path) ?? '';
         if (fallback.length > sr.snippet.length) sr.snippet = fallback;
       }
-      if (sr.snippet.length > snippetLength) sr.snippet = sr.snippet.slice(0, snippetLength);
+      if (sr.snippet.length > snippetLength)
+        sr.snippet = capSnippet(sr.snippet, snippetLength, r.hit);
       return {
         ...sr,
         rank: i + 1,

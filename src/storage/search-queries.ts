@@ -56,7 +56,7 @@ export function prepareBm25Rows(
       ...row,
       render: () => {
         const { text, hash } = documentText(db, row.path);
-        if (text === null) return { snippet: '', location: undefined };
+        if (text === null) return { snippet: '', offset: -1, location: undefined };
         const { snippet, offset } = renderMatch(
           row,
           hash,
@@ -67,7 +67,11 @@ export function prepareBm25Rows(
           numTokens,
           row.paged === 1,
         );
-        return { snippet, location: offset < 0 ? undefined : locatePage(row.path, text, offset) };
+        return {
+          snippet,
+          offset,
+          location: !row.paged || offset < 0 ? undefined : locatePage(row.path, text, offset),
+        };
       },
     }));
 }
@@ -147,33 +151,24 @@ export function readNoteContent(notePath: string) {
 }
 
 interface ChunkRow extends FragmentRow {
-  chunk_index: number;
   char_start: number | null;
   char_end: number | null;
 }
-// Keys and offsets are UTF-16. SQLite substr() counts code points instead.
-// Preserve the first heading match and the last unheaded match in source order.
-export function readSnippetChunk(path: string, key: string) {
+// The selected token can fall anywhere in a window spanning several chunks.
+// Use its projection offset, then return the chunk's original source ranges.
+export function readSnippetChunk(path: string, offset: number) {
   const db = getDb();
-  const { text } = documentText(db, path);
-  const pos = text?.indexOf(key) ?? -1;
-  if (pos < 0 || !text) return;
-  const rows = prepareRead(
+  const row = prepareRead<ChunkRow>(
     db,
-    `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.chunk_index,c.char_start,c.char_end
- FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path=? AND c.end>=?
- ORDER BY c.chunk_index`,
-  ).iterate(path, pos + key.length) as Iterable<ChunkRow>;
-  let found;
-  for (const row of rows) {
-    if (!text.slice(row.start, row.end).includes(key)) continue;
-    const headingPath = row.heading_ranges
-      ? (fragmentText(db, row)?.heading ?? null)
-      : row.heading_path;
-    found = { headingPath, charStart: row.char_start, charEnd: row.char_end };
-    if (headingPath) break;
-  }
-  return found;
+    `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.char_start,c.char_end
+ FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path=? AND c.start<=? AND c.end>?
+ ORDER BY c.chunk_index LIMIT 1`,
+  ).get(path, offset, offset);
+  if (!row) return;
+  const headingPath = row.heading_ranges
+    ? (fragmentText(db, row)?.heading ?? null)
+    : row.heading_path;
+  return { headingPath, charStart: row.char_start, charEnd: row.char_end };
 }
 
 // sqlite-vec caps the number of nearest chunks, not the number of documents.

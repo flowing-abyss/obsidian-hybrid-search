@@ -23,6 +23,16 @@ function windowOffset(marked: string, snippet: string, start: string, end: strin
   return first;
 }
 
+// Match the entire selected window. Its opening words can occur in an
+// unrelated chunk. Indices in JS and in the projection are both UTF-16.
+function firstHit(text: string, snippet: string, start: string, end: string) {
+  const window = snippet.replace(/^\.\.\.|\.\.\.$/g, '');
+  const hit = window.indexOf(start);
+  if (hit < 0) return -1;
+  const pos = text.indexOf(window.replaceAll(start, '').replaceAll(end, ''));
+  return pos < 0 ? -1 : pos + hit;
+}
+
 // Contentless FTS returns NULL for snippet(). Use the same tokenizer and
 // auxiliary functions over the selected row. Only terms and positions survive
 // a call. The external-content view sees the verified projection synchronously.
@@ -81,7 +91,10 @@ function createRenderer() {
         : undefined;
       return {
         snippet: snippet ?? '',
-        offset: marked && snippet ? windowOffset(marked, snippet, start, end) : -1,
+        offset:
+          marked && snippet
+            ? windowOffset(marked, snippet, start, end)
+            : firstHit(text, snippet ?? '', start, end),
       };
     } finally {
       current = null;

@@ -327,3 +327,49 @@ it('separates cached hits after reopening another vault at the same database ver
     rmSync(alternate, { recursive: true, force: true });
   }
 });
+
+it('anchors the highlighted occurrence even when the start of the window repeats under a different heading', async () => {
+  const prefix = 'identical text before the matching line '.repeat(12);
+  const a = '# First\r\n' + prefix + 'repeated line\r\n';
+  const b = '# Second\r\n' + prefix + 'repeated uniquehit near the very end\r\n';
+  const text = a + b;
+  storage.upsertSearchNote({
+    path: 'repeats.md',
+    title: 'Headings',
+    tags: [],
+    mtime: 1,
+    hash: 'seed',
+    content: text,
+    chunks: [
+      {
+        embedding: null,
+        text: a,
+        start: 0,
+        end: a.length,
+        charStart: 0,
+        charEnd: a.length,
+        headingPath: '# First',
+      },
+      {
+        embedding: null,
+        text: b,
+        start: a.length,
+        end: text.length,
+        charStart: a.length,
+        charEnd: text.length,
+        headingPath: '# Second',
+      },
+    ],
+  });
+  for (const snippetLength of [300, 400, 0]) {
+    const [hit] = await search('repeated uniquehit', {
+      mode: 'fulltext',
+      anchors: true,
+      snippetLength,
+    });
+    if (snippetLength) assert.ok(hit?.snippet.includes('uniquehit'));
+    assert.equal(hit?.previewAnchors?.[0]?.headingPath, '# Second');
+    assert.equal(hit?.previewAnchors?.[0]?.charStart, a.length);
+    assert.equal(hit?.previewAnchors?.[0]?.charEnd, text.length);
+  }
+});
