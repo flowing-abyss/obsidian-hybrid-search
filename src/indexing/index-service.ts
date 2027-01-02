@@ -41,7 +41,6 @@ import {
   indexFileWithRecovery,
   indexVaultSync,
   populateMissingLinks,
-  populateMissingMarkdownReferences,
   startBackgroundIndexing,
   startWatcher,
   type IndexResult,
@@ -115,7 +114,6 @@ async function initializeOwner(run: IndexRunContext): Promise<number> {
     apiModel: config.apiModel,
   });
   await populateMissingLinks(run);
-  await populateMissingMarkdownReferences(run);
   clearIndexFailures(run.lease, '', 'initialize');
   return chunkPolicy.chunkTokens;
 }

@@ -129,7 +129,7 @@ async function openInObsidian(
         const { stdout } = await execAsync(executable, [vault, 'eval', 'code=' + code], {
           timeout: 10000,
         });
-        if (stdout.includes('ohs-opened')) continue;
+        if (/^(?:=> )?ohs-opened\s*$/m.test(stdout)) continue;
       } catch {
         // Older hosts can still open the file through the normal command.
       }
@@ -698,7 +698,7 @@ function readRaw(paths: string[]): void {
       continue;
     }
     statNoteSource(config.vaultPath, fullPath);
-    if (isPdf(notePath))
+    if (isPdf(fullPath))
       throw new Error('Binary PDF output is disabled. Use ohs read with --page instead.');
     const raw = readFileSync(fullPath, 'utf-8');
     process.stdout.write(raw);

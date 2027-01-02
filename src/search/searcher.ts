@@ -309,6 +309,7 @@ export function searchBm25(
   buildAnchors = false,
   predicate?: FilterPredicate,
   defer: boolean | 'hybrid' = false,
+  phrase?: string,
 ): RawResult[] {
   const readRows = prepareBm25Rows(
     limit,
@@ -324,7 +325,8 @@ export function searchBm25(
     // relevant documents whenever a single query word (e.g. "between", "organize")
     // was absent from the document—even if that document was the best conceptual
     // match for every other term in the query.
-    const rows = readRows(lexicalQuery(query, defer === 'hybrid'));
+    const expression = phrase ?? lexicalQuery(query, defer === 'hybrid');
+    const rows = readRows(expression);
 
     const results: RawResult[] = rows.map((row) => {
       const score = Math.abs(row.rank) / (1 + Math.abs(row.rank));
@@ -340,7 +342,7 @@ export function searchBm25(
           // A zero semantic score can still supply the last preview when
           // only an earlier reformulation matched the lexical index.
           if (isPdf(row.path)) {
-            result.pdfQuery = lexicalQuery(query, defer === 'hybrid');
+            result.pdfQuery = expression;
             return;
           }
           const keepVector = result.scores.semantic || result.previewVector?.last;
@@ -412,12 +414,12 @@ function loadMatch(result: RawResult, reranking = false) {
   delete result.loadLexical;
 }
 
-async function loadPdfMatches(results: RawResult[]) {
+async function loadPdfMatches(results: RawResult[], preview = true) {
   for (const raw of results) {
     if (!isPdf(raw.path)) continue;
     loadMatch(raw);
     try {
-      await resolveEvidence(raw);
+      await resolveEvidence(raw, preview);
     } catch (error) {
       reportFallback(
         'PDF preview unavailable. Check the original file and reindex. ' +
@@ -743,12 +745,28 @@ function lexicalWeight(vectors: RawResult[]) {
   return Math.max(0.25, Math.min(0.6, 1 - 8 * spread));
 }
 
+// A short personal quote may rank behind books containing each word
+// hundreds of times. Give a unique consecutive phrase its own vote.
+function uniquePhrase(
+  query: string,
+  length: number,
+  anchors: boolean,
+  predicate?: FilterPredicate,
+) {
+  const words = query.normalize('NFC').match(/[\p{L}\p{N}]+/gu);
+  if (!words || words.length < 3 || words.length > 32) return [];
+  const phrase = '"' + words.join(' ') + '"';
+  const rows = searchBm25(query, 2, length, anchors, predicate, 'hybrid', phrase);
+  return rows.length === 1 ? rows : [];
+}
+
 function fuseHybrid(
   query: string,
   vectors: RawResult[],
   lexical: RawResult[],
   titles: RawResult[],
   compact: boolean,
+  literal: RawResult[],
 ) {
   const name = query.trim().normalize('NFD').toLowerCase();
   const exact = new Map<string, RawResult>();
@@ -772,9 +790,15 @@ function fuseHybrid(
   // With k=60, incidental trigram agreement can overturn a joint #1.
   // Steeper decay keeps both top ranks meaningful in a 20-document pool.
   return rrfFusion(
-    [vectors, lexical, [...exact.values()], partial.filter((r) => !exact.has(r.path))],
+    [
+      vectors,
+      lexical,
+      [...exact.values()],
+      partial.filter((r) => !exact.has(r.path)),
+      exact.size ? [] : literal,
+    ],
     2,
-    [1, lexicalWeight(vectors), 2, 0.15],
+    [1, lexicalWeight(vectors), 2, 0.15, 1.5],
   );
 }
 
@@ -1354,7 +1378,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
 
   let selected = applyThreshold(results, threshold);
   if (!noLimit) selected = selected.slice(0, limit);
-  if (selected.some((r) => isPdf(r.path))) await loadPdfMatches(selected);
+  if (selected.some((r) => isPdf(r.path))) await loadPdfMatches(selected, snippetLength > 0);
   const { filteredResults, final } = measureSearchStageSync('filterAndFormat', () => {
     // Scope, tag and frontmatter are pushed into every retrieval arm as a SQL
     // predicate, so there is nothing left for them to trim here. applyThreshold
@@ -1598,8 +1622,12 @@ async function searchByQuery(
   const fuzzyResults = measureSearchStageSync('fuzzyTitle', () =>
     searchFuzzyTitle(query, candidateLimit, predicate, compact),
   );
+  const literal =
+    compact && bm25Results.length && hasIndexedPdf()
+      ? uniquePhrase(query, snippetLength, buildAnchors, predicate)
+      : [];
   let results = measureSearchStageSync('rrfFusion', () =>
-    fuseHybrid(query, vectorResults, bm25Results, fuzzyResults, compact),
+    fuseHybrid(query, vectorResults, bm25Results, fuzzyResults, compact, literal),
   );
 
   // Populate scores.hybrid for hybrid mode — always, regardless of rerank flag

@@ -77,8 +77,9 @@ async function recognize({ raster, width, height }: Raster, signal: AbortSignal)
     }
     child.once('error', failed);
     child.once('close', (code) => {
-      if (code === 0 && !/Error opening data file|Failed loading language/i.test(diagnostic))
-        resolve(text);
+      if (/Error opening data file|Failed loading language/i.test(diagnostic))
+        failed({ code: 'ENOENT' });
+      else if (code === 0) resolve(text);
       else failed();
     });
     child.stdin.once('error', failed);

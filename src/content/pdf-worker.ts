@@ -70,7 +70,7 @@ async function open(lib: PDFiumLibrary, job: Job) {
     }
   }
   if (!job.data) throw new Error('PDF cache expired');
-  while (documents.size >= 12 || size + job.data.byteLength > 256 * 1024 * 1024) {
+  while (documents.size >= 12 || size + job.data.byteLength > 384 * 1024 * 1024) {
     const key = documents.keys().next().value!;
     const evicted = documents.get(key)!;
     documents.delete(key);

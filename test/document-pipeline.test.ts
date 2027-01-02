@@ -773,3 +773,86 @@ it('opens a binary once for several verified pages and invalidates on replacemen
   }
   assert.equal(load.mock.calls.length, 2);
 });
+
+it('checks page-only requests without decoding the page and invalidates after replacement', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { withSearchProfiling, SearchTimingCollector } =
+    await import('../src/search/search-profile.js');
+  const file = path.join(vault, 'lookup.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('An introductory page', 'An obsolete passage called solstice.'));
+  await storage.withTestIndexRun(async (run) =>
+    assert.equal(await indexFile(run, file, 512), 'indexed'),
+  );
+  const collector = new SearchTimingCollector();
+  const lookup = () => search('solstice', { mode: 'fulltext', snippetLength: 0 });
+  const [found] = await withSearchProfiling(collector, lookup);
+  assert.equal(found?.page, 2);
+  assert.equal(found.snippet, '');
+  assert.equal(
+    collector.summary().find((s) => s.stage === 'pdfPage'),
+    undefined,
+  );
+  assert.match((await search('solstice', { mode: 'fulltext' }))[0]!.snippet, /solstice/);
+  writeFileSync(file, makePdf('Replacement'));
+  assert.equal((await lookup())[0]?.page, undefined);
+  rmSync(file);
+});
+
+it('resolves old Markdown references on first PDF discovery and preserves late snippet matches', async () => {
+  const { populateMissingLinks, populateMissingMarkdownReferences } =
+    await import('../src/indexing/indexer.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const name = 'Café.pdf';
+  const file = path.join(vault, name);
+  const target = file.normalize('NFD');
+  const note = path.join(vault, 'Old.md');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(note, 'See [the article](Café.pdf#page=1).');
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, note, 512), 'indexed');
+    await populateMissingLinks(run);
+    await populateMissingMarkdownReferences(run);
+    for (let i = 0; i < 2; i++) {
+      writeFileSync(file, makePdf('introduction '.repeat(38) + 'solstice'));
+      assert.equal(await indexFile(run, target, 512), 'indexed');
+      await populateMissingLinks(run);
+      const [hit] = await search('solstice', { mode: 'fulltext', snippetLength: 12 });
+      assert.deepEqual(hit?.markdownBacklinks, ['Old.md']);
+      assert.match(hit.snippet, /solstice/);
+      assert.equal(hit?.page, 1);
+      rmSync(file);
+      await indexFile(run, target, 512);
+      assert.deepEqual(await search('solstice', { mode: 'fulltext' }), []);
+    }
+  });
+  rmSync(note);
+});
+
+it('keeps the page with a verbatim match and the separate semantic page as an alternative', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'Fieldwork.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(
+    file,
+    makePdf(
+      'An unrelated opening about rainfall, clouds and storms.',
+      'The eastern fjord displaced our mooring.',
+    ),
+  );
+  await storage.withTestIndexRun(async (run) =>
+    assert.equal(await indexFile(run, file, 512), 'indexed'),
+  );
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  try {
+    const input = 'eastern fjord displaced';
+    assert.equal((await search(input, { mode: 'semantic' }))[0]?.page, 1);
+    const [hit] = await search(input, { mode: 'hybrid' });
+    assert.equal(hit?.page, 2);
+    assert.deepEqual(hit?.pages, [1]);
+    assert.match(hit.snippet, /eastern fjord displaced/);
+  } finally {
+    query.mockRestore();
+    rmSync(file);
+  }
+});

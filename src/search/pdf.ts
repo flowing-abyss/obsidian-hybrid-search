@@ -26,12 +26,14 @@ function remember(key: string, text: string) {
 
 // Serialize cold reads so simultaneous queries cannot multiply the binary
 // and WASM allocation budgets. Queued requests recheck the verified cache.
+const verified = new Set<string>();
 let reading = Promise.resolve();
-function readPage(path: string, row: PageRow, explicit: boolean) {
+function readPage(path: string, row: PageRow, explicit: boolean, preview = true) {
   const files = createNoteSourceReader(config.vaultPath);
   const job = reading.then(async () => {
     const fingerprint = files.fingerprint(path);
     if (!fingerprint) return;
+    const sourceKey = JSON.stringify([config.vaultPath, path, fingerprint, row.source]);
     const key = JSON.stringify([
       config.vaultPath,
       path,
@@ -54,12 +56,12 @@ function readPage(path: string, row: PageRow, explicit: boolean) {
         });
       // For a scan only explicit reads pay for OCR. A cold result can use
       // the part of the existing bounded excerpt on this verified page.
-      if (row.ocr && !explicit) {
-        await load();
+      if (!preview || (row.ocr && !explicit)) {
+        if (!verified.has(sourceKey)) await load();
         text = row.excerpt.slice(row.start, row.end);
       } else {
         const source = {
-          key: JSON.stringify([config.vaultPath, path, fingerprint, row.source]),
+          key: sourceKey,
           load,
         };
         const result = await measureSearchStage('pdfPage', () =>
@@ -69,6 +71,12 @@ function readPage(path: string, row: PageRow, explicit: boolean) {
         if (digest(text) !== row.hash) return;
       }
       if (files.fingerprint(path) !== fingerprint) return;
+      if (verified.size >= 128) verified.delete(verified.values().next().value!);
+      verified.add(sourceKey);
+      if (!preview) {
+        readDependencies()?.set(path, fingerprint);
+        return '';
+      }
       remember(key, text);
     }
     readDependencies()?.set(path, fingerprint);
@@ -93,6 +101,7 @@ export async function readPdf(path: string, page: number) {
 interface Candidate {
   path: string;
   snippet: string;
+  hit?: { heading: number; start: number; end: number; offset: number };
   chunkText?: string;
   page?: number;
   pages?: number[];
@@ -100,21 +109,30 @@ interface Candidate {
   vectorPage?: { page: number; start: number; end: number };
 }
 
-export async function resolveEvidence(hit: Candidate) {
+export async function resolveEvidence(hit: Candidate, preview = true) {
   if (hit.page) return;
   readDependencies()?.set(hit.path, '');
   const lexical = measureSearchStageSync('pdfLexical', () =>
     hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery) : [],
   );
-  const page = hit.vectorPage?.page ?? lexical[0] ?? 1;
+  // Show the strongest matching passage on the page index. A document
+  // may match in both arms on different pages, especially in textbooks.
+  const page = lexical[0] ?? hit.vectorPage?.page ?? 1;
   const row = pdfPage(hit.path, page);
   if (!row) return;
-  const text = await readPage(hit.path, row, false);
+  const text = await readPage(hit.path, row, false, preview);
   if (text === undefined) return;
   hit.page = page;
-  const others = lexical.filter((n) => n !== page).slice(0, 3);
+  const alternatives = new Set(lexical);
+  if (hit.vectorPage) alternatives.add(hit.vectorPage.page);
+  alternatives.delete(page);
+  const others = Array.from(alternatives);
+  if (hit.vectorPage && hit.vectorPage.page !== page && others.length > 3)
+    others[2] = hit.vectorPage.page;
+  others.splice(3);
   if (others.length) hit.pages = others;
-  const fragment = hit.vectorPage;
+  if (!preview) return;
+  const fragment = hit.vectorPage?.page === page ? hit.vectorPage : undefined;
   const body = fragment ? text.slice(fragment.start - row.start, fragment.end - row.start) : text;
   hit.chunkText = body;
   hit.snippet = body;
@@ -130,7 +148,13 @@ export async function resolveEvidence(hit: Candidate) {
       end,
       64,
     );
-    if (match.snippet) hit.snippet = match.snippet.replaceAll(start, '').replaceAll(end, '');
+    if (match.snippet) {
+      const first = match.snippet.indexOf(start);
+      const last = match.snippet.indexOf(end);
+      if (first >= 0 && last > first)
+        hit.hit = { heading: 0, start: first, end: last - start.length, offset: 0 };
+      hit.snippet = match.snippet.replaceAll(start, '').replaceAll(end, '');
+    }
     if (!fragment) hit.chunkText = hit.snippet;
   }
 }

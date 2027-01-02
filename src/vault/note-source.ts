@@ -3,6 +3,7 @@ import { open } from 'node:fs/promises';
 import path from 'node:path';
 
 interface NoteSourceReader {
+  physicalPath(notePath: string): string | undefined;
   fingerprint(notePath: string): string;
   binary(notePath: string, maxBytes: number): Promise<Buffer | null>;
   read(notePath: string): string | null;
@@ -101,6 +102,9 @@ export function createNoteSourceReader(vaultPath: string): NoteSourceReader {
     throw readError(notePath, { code: 'EISDIR' });
   };
   return {
+    physicalPath(notePath) {
+      return locate(notePath)?.file;
+    },
     fingerprint(notePath) {
       const entry = locate(notePath);
       if (!entry) return '';

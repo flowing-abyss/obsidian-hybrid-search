@@ -1114,6 +1114,9 @@ export function upsertNote(
       if (!existing || existing.title !== note.title || existing.aliases !== aliasesJson)
         invalidateWikiLinks(db);
 
+      // An existing Markdown note may already reference a newly indexed PDF.
+      if (!existing && note.pdf)
+        db.prepare("DELETE FROM settings WHERE key='markdown_links_v1'").run();
       if (existing) deleteVecChunksForNote(db, existing.id);
       const noteId = writeDocument(db, note, aliasesJson, existing?.id);
       if (existing) db.prepare('DELETE FROM chunks WHERE note_id = ?').run(noteId);
@@ -1295,6 +1298,8 @@ export function deleteNote(lease: IndexLease, notePath: string, keepLinks = fals
     db.prepare('DELETE FROM note_urls WHERE from_path = ?').run(notePath);
     db.prepare('DELETE FROM notes WHERE id = ?').run(note.id);
     invalidateWikiLinks(db);
+    if (/\.pdf$/i.test(notePath))
+      db.prepare("DELETE FROM settings WHERE key='markdown_links_v1'").run();
     logEvent('deleted', notePath);
     bumpDbVersion();
   });

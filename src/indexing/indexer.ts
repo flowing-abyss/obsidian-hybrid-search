@@ -382,7 +382,7 @@ async function prepareSource(
     throw error;
   }
   // A later edit must not be suppressed by a failure from this source snapshot.
-  const fingerprint = sourceFingerprint(run, stat);
+  const fingerprint = sourceFingerprint(run, stat, fullPath);
   try {
     const preparation =
       force && isPdf(fullPath) && run.reuseEmbeddings === undefined
@@ -521,6 +521,13 @@ export async function indexFile(
 ): Promise<'indexed' | 'skipped' | { error: string; cause?: unknown }> {
   let attemptedFingerprint = fileFingerprint(fullPath, run);
   try {
+    if (isPdf(fullPath)) {
+      // Retry keys are NFD. On case-sensitive filesystems the physical file
+      // may have a different Unicode spelling, including in parent folders.
+      fullPath =
+        createNoteSourceReader(config.vaultPath).physicalPath(toPhysicalRelativePath(fullPath)) ??
+        fullPath;
+    }
     const chunkPolicy = await prepareChunkPolicy(run, false, contextLength);
     const preparationPolicy =
       policy ?? createIgnorePolicyForFiles([toPhysicalRelativePath(fullPath)]);
@@ -563,7 +570,7 @@ export async function indexFile(
           updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
         return 'skipped';
       }
-      attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint);
+      attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint, fullPath);
       const published = await retryIndexWrite(run, () =>
         withIndexMutation(run.lease, () => {
           // Recheck only after SQLite admits this attempt. A busy wait may have
@@ -662,11 +669,12 @@ export async function populateMissingLinks(run: IndexRunContext): Promise<void> 
   await runWithDatabaseRecovery(run, 'wiki link repair', () =>
     storePopulateMissingLinks(run.lease, createWikilinkResolver()),
   );
+  await populateMissingMarkdownReferences(run);
 }
 
 /**
- * One-time migration: populate resolved Markdown file links and external URLs
- * from indexed target metadata for all notes indexed before this feature existed.
+ * Populate resolved Markdown file links and external URLs after migration or a PDF catalog change
+ * using the stored unresolved targets.
  */
 // eslint-disable-next-line @typescript-eslint/require-await
 export async function populateMissingMarkdownReferences(run: IndexRunContext): Promise<void> {
@@ -917,15 +925,21 @@ function fileFingerprint(fullPath: string, run: IndexRunContext): string {
   } catch {
     /* Missing paths retry when created. */
   }
-  return sourceFingerprint(run, stat);
+  return sourceFingerprint(run, stat, fullPath);
 }
 
 function sourceFingerprint(
   run: IndexRunContext,
   stat: Pick<Stats, 'mtimeMs' | 'ctimeMs' | 'size'> | undefined,
+  fullPath: string,
 ): string {
+  const pdf = isPdf(fullPath)
+    ? pdfVersion + ':' + String(process.env.OBSIDIAN_PDF_REMOTE === 'true') + ':'
+    : '';
   const fingerprint = stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : 'missing';
-  return `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`;
+  return (
+    pdf + `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`
+  );
 }
 
 interface IndexQueue {
