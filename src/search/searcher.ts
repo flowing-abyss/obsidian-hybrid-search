@@ -179,7 +179,7 @@ interface RawResult {
   page?: number;
   pages?: number[];
   vectorPage?: { page: number; start: number; end: number };
-  pdfQuery?: string;
+  pdfQuery?: { expression: string; verbatim: boolean };
   loadVector?: (result: RawResult) => void;
   previewVector?: { load: (result: RawResult) => void; last: boolean };
   loadLexical?: (result: RawResult) => void;
@@ -342,7 +342,7 @@ export function searchBm25(
           // A zero semantic score can still supply the last preview when
           // only an earlier reformulation matched the lexical index.
           if (isPdf(row.path)) {
-            result.pdfQuery = expression;
+            result.pdfQuery = { expression, verbatim: phrase !== undefined };
             return;
           }
           const keepVector = result.scores.semantic || result.previewVector?.last;

@@ -105,7 +105,7 @@ interface Candidate {
   chunkText?: string;
   page?: number;
   pages?: number[];
-  pdfQuery?: string;
+  pdfQuery?: { expression: string; verbatim: boolean };
   vectorPage?: { page: number; start: number; end: number };
 }
 
@@ -113,11 +113,12 @@ export async function resolveEvidence(hit: Candidate, preview = true) {
   if (hit.page) return;
   readDependencies()?.set(hit.path, '');
   const lexical = measureSearchStageSync('pdfLexical', () =>
-    hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery) : [],
+    hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery.expression) : [],
   );
-  // Show the strongest matching passage on the page index. A document
-  // may match in both arms on different pages, especially in textbooks.
-  const page = lexical[0] ?? hit.vectorPage?.page ?? 1;
+  // Isolated word matches in questions often point to the introduction.
+  // Prefer semantic evidence unless a unique contiguous phrase matched.
+  const verbatim = hit.pdfQuery?.verbatim ? lexical[0] : undefined;
+  const page = verbatim ?? hit.vectorPage?.page ?? lexical[0] ?? 1;
   const row = pdfPage(hit.path, page);
   if (!row) return;
   const text = await readPage(hit.path, row, false, preview);
@@ -143,7 +144,7 @@ export async function resolveEvidence(hit: Candidate, preview = true) {
       { title: '', aliases: null },
       row.hash,
       text,
-      hit.pdfQuery,
+      hit.pdfQuery.expression,
       start,
       end,
       64,

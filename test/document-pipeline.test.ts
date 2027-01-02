@@ -851,6 +851,10 @@ it('keeps the page with a verbatim match and the separate semantic page as an al
     assert.equal(hit?.page, 2);
     assert.deepEqual(hit?.pages, [1]);
     assert.match(hit.snippet, /eastern fjord displaced/);
+    const [semantic] = await search('mooring displaced eastern', { mode: 'hybrid' });
+    assert.equal(semantic?.page, 1);
+    assert.deepEqual(semantic?.pages, [2]);
+    assert.match(semantic.snippet, /unrelated opening/);
   } finally {
     query.mockRestore();
     rmSync(file);
