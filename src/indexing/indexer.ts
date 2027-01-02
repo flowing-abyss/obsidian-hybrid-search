@@ -13,8 +13,15 @@ import {
 import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
 import { parseWikilinks } from '../content/note-extractor.js';
 import { isPdf, pdfDocument, PdfExtractionError, pdfLimit, pdfVersion } from '../content/pdf.js';
+import {
+  bookLimit,
+  bookVersion,
+  DocumentExtractionError,
+  publicationDocument,
+} from '../content/publication.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
+import { extension, isBook, isSectioned } from '../contracts/documents.js';
 import { activeModelName, useRemoteEmbeddings } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
 import type { ChunkPolicy } from '../storage/db.js';
@@ -210,7 +217,7 @@ function resolveMarkdownReferencesForNote(
 }
 
 function supportedDocument(name: string) {
-  return name.endsWith('.md') || isPdf(name);
+  return name.endsWith('.md') || isSectioned(name);
 }
 
 function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generator<string> {
@@ -286,14 +293,17 @@ class SourcePreparationError extends Error {
 async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const pdf = isPdf(fullPath);
+    if (isBook(fullPath) && stat.size > bookLimit)
+      throw new DocumentExtractionError('Document exceeds 64 MiB.');
     if (pdf && stat.size > pdfLimit) throw new PdfExtractionError('PDF exceeds 192 MiB');
-    const raw = pdf
+    const raw = isSectioned(fullPath)
       ? await createNoteSourceReader(config.vaultPath).binary(
           toPhysicalRelativePath(fullPath),
-          pdfLimit,
+          pdf ? pdfLimit : bookLimit,
         )
       : await readFile(fullPath, 'utf-8');
-    if (raw === null) throw new Error('PDF changed during read. Retry after the edits settle.');
+    if (raw === null)
+      throw new Error('Document changed during read. Retry after the edits settle.');
     const current = statNoteSource(config.vaultPath, fullPath);
     if (
       current.mtimeMs === stat.mtimeMs &&
@@ -330,7 +340,7 @@ function prepareIndexFileWithSource(...args: Parameters<typeof prepareSource>) {
     const done = run.trackFile(toPhysicalRelativePath(file));
     return prepareSource(...args).finally(done);
   };
-  if (!isPdf(args[1])) return prepare();
+  if (!isSectioned(args[1])) return prepare();
   const job = pdfQueue.then(prepare);
   pdfQueue = job.then(
     () => {},
@@ -355,8 +365,16 @@ async function prepareSource(
   try {
     stat = statNoteSource(config.vaultPath, fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
-    const prefix = isPdf(fullPath) ? pdfVersion + ':' : '';
-    if (prefix && useRemoteEmbeddings() && process.env.OBSIDIAN_PDF_REMOTE !== 'true')
+    const prefix = isPdf(fullPath) ? pdfVersion + ':' : isBook(fullPath) ? bookVersion + ':' : '';
+    if (
+      isBook(fullPath) &&
+      useRemoteEmbeddings() &&
+      process.env.OBSIDIAN_DOCUMENTS_REMOTE !== 'true'
+    )
+      throw new DocumentExtractionError(
+        'Documents require local embeddings or explicit consent via OBSIDIAN_DOCUMENTS_REMOTE=true.',
+      );
+    if (isPdf(fullPath) && useRemoteEmbeddings() && process.env.OBSIDIAN_PDF_REMOTE !== 'true')
       throw new Error(
         'PDF requires local embeddings or consent to the configured provider via OBSIDIAN_PDF_REMOTE=true',
       );
@@ -395,7 +413,7 @@ async function prepareSource(
   const fingerprint = sourceFingerprint(run, stat, fullPath);
   try {
     const preparation =
-      force && isPdf(fullPath) && run.reuseEmbeddings === undefined
+      force && isSectioned(fullPath) && run.reuseEmbeddings === undefined
         ? { ...run, reuseEmbeddings: false }
         : run;
     return await prepareIndexSource(preparation, fullPath, contextLength, stat, raw, hash);
@@ -428,12 +446,20 @@ async function prepareIndexSource(
               contextLength,
               filter ? (body) => filter.project(body, { signal }) : undefined,
             )
-          : pdfDocument(
-              raw,
-              path.parse(fullPath).name,
-              signal,
-              filter ? (text) => filter.project(text, { signal }) : undefined,
-            ),
+          : isBook(fullPath)
+            ? publicationDocument(
+                raw,
+                extension(fullPath)!,
+                path.parse(fullPath).name,
+                signal,
+                filter ? (text) => filter.project(text, { signal }) : undefined,
+              )
+            : pdfDocument(
+                raw,
+                path.parse(fullPath).name,
+                signal,
+                filter ? (text) => filter.project(text, { signal }) : undefined,
+              ),
     },
     contextLength,
   );
@@ -528,7 +554,7 @@ function confirmUnchanged(
 ) {
   if (prepared.updateMtime)
     updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
-  if (isPdf(prepared.path) && hasIndexFailure(prepared.path, 'index'))
+  if (isSectioned(prepared.path) && hasIndexFailure(prepared.path, 'index'))
     clearIndexFailures(run.lease, prepared.path, 'index');
 }
 
@@ -541,7 +567,7 @@ export async function indexFile(
 ): Promise<'indexed' | 'skipped' | { error: string; cause?: unknown }> {
   let attemptedFingerprint = fileFingerprint(fullPath, run);
   try {
-    if (isPdf(fullPath)) {
+    if (isSectioned(fullPath)) {
       // Retry keys are NFD. On case-sensitive filesystems the physical file
       // may have a different Unicode spelling, including in parent folders.
       fullPath =
@@ -917,9 +943,9 @@ export async function indexVaultSync(
     process.stderr.write(`  ${e.path}: ${e.error}\n`);
   }
   if (options.requireClean === true && result.errors.length > 0) {
-    if (result.errors.every(({ path: file }) => isPdf(file)))
+    if (result.errors.every(({ path: file }) => isSectioned(file)))
       throw new Error(
-        'PDF coverage is partial. Other files remain searchable. Check ohs status and retry with ohs reindex --errors.',
+        'Document coverage is partial. Other files remain searchable. Check ohs status and retry with ohs reindex --errors.',
       );
     throw new Error(
       `Full-vault reindex failed with ${result.errors.length} error${
@@ -970,7 +996,10 @@ export function sourceFingerprint(
     : '';
   const fingerprint = stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : 'missing';
   return (
-    pdf + `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`
+    (isBook(fullPath)
+      ? bookVersion + ':' + String(process.env.OBSIDIAN_DOCUMENTS_REMOTE === 'true') + ':'
+      : pdf) +
+    `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`
   );
 }
 

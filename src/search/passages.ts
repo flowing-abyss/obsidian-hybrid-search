@@ -1,4 +1,5 @@
 import { isPdf } from '../content/pdf.js';
+import { extension, isBook, isSectioned } from '../contracts/documents.js';
 import type { FilterPredicate } from '../contracts/filter-predicate.js';
 import { activeModelName } from '../inference/embedder.js';
 import { assertEmbeddingModelCompatible, hasVecTable } from '../storage/db.js';
@@ -10,13 +11,15 @@ import {
   markdownProjection,
   type Passage,
 } from '../storage/passages.js';
-import { rankedPages } from '../storage/pdf-queries.js';
+import { pdfPage, rankedPages } from '../storage/pdf-queries.js';
 import { readFragment, readNoteIdentity } from '../storage/search-queries.js';
 import { renderMatch } from '../storage/snippets.js';
 import { lexicalQuery } from './lexical-query.js';
 import { lexicalPassage, semanticMatch } from './markdown-passage.js';
-import { resolveEvidence } from './pdf.js';
+import { focusLiteral, readSection, resolveEvidence } from './pdf.js';
+import { windowText } from './publication.js';
 import type { SearchOptions, SearchResult } from './searcher.js';
+import { literals } from './target.js';
 
 interface Place {
   page?: number;
@@ -29,14 +32,16 @@ interface Place {
 }
 type Anchor = NonNullable<SearchResult['previewAnchors']>[number];
 type Hit = NonNullable<ReturnType<typeof readNoteIdentity>> & {
+  passage?: NonNullable<SearchResult['passage']>;
+  window?: NonNullable<SearchResult['window']>;
   line?: number;
   annotation?: string;
   snippet: string;
   score: number;
   scores: { bm25?: number; semantic?: number; hybrid?: number };
   hit?: { heading: number; start: number; end: number; offset: number };
-  pdfQuery?: { expression: string; verbatim: boolean };
-  vectorPage?: { page: number; start: number; end: number };
+  pdfQuery?: { input: string; expression: string; verbatim: boolean };
+  vectorPage?: { input?: string; page: number; start: number; end: number };
   page?: number;
   previewAnchors?: Anchor[];
   primaryAnchorIndex?: number;
@@ -45,12 +50,14 @@ type Hit = NonNullable<ReturnType<typeof readNoteIdentity>> & {
 function exactPath(input: string, options: SearchOptions) {
   const path = options.within!.normalize('NFD');
   if (
-    !/\.(?:md|pdf)$/i.test(path) ||
+    !extension(path) ||
     /[\\\0]/.test(path) ||
     path.split('/').some((s) => !s || s === '.' || s === '..') ||
     /^[a-z]:/i.test(path)
   )
-    throw new Error('Expected an exact vault-relative .md or .pdf path');
+    throw new Error(
+      'Expected an exact vault-relative .md or .pdf path, or a supported publication path',
+    );
   if (
     !input.trim() ||
     options.mode === 'title' ||
@@ -60,29 +67,40 @@ function exactPath(input: string, options: SearchOptions) {
   )
     throw new Error('Use within with one text query and hybrid, fulltext or semantic mode');
   if (isPdf(path) && options.pdf === false) throw new Error('PDF support required');
+  if (isBook(path) && options.documents === false) throw new Error('Document support required');
   return path;
 }
 
-function pdfPlaces(path: string, query: string, expression: string, chunks: Passage[]) {
+function sectionPlaces(
+  path: string,
+  query: string,
+  expression: string,
+  chunks: Passage[],
+  granular: boolean,
+) {
   const places = new Map<number, Place>();
   if (expression) {
     const pages = rankedPages(path, expression, -1);
     const phrase = query.trim().replaceAll('"', ' ');
-    const literals = phrase.includes(' ') ? rankedPages(path, '"' + phrase + '"', -1) : [];
-    for (const page of [...literals, ...pages])
+    const preferred = phrase.includes(' ') ? rankedPages(path, '"' + phrase + '"', -1) : [];
+    for (const page of [...preferred, ...pages])
       if (!places.has(page)) places.set(page, { page, lexical: 1 / (1 + places.size) });
   }
+  const more: Place[] = [];
   for (const chunk of chunks) {
     if (!chunk.page || chunk.distance === null) continue;
     const page = chunk.page;
     const place = places.get(page) ?? { page };
+    const semantic = Math.max(0, 1 - chunk.distance ** 2 / 2);
     if (!place.chunk || chunk.distance < place.chunk.distance!) {
+      if (granular && place.chunk)
+        more.push({ page, chunk: place.chunk, semantic: place.semantic });
       place.chunk = chunk;
-      place.semantic = Math.max(0, 1 - chunk.distance ** 2 / 2);
+      place.semantic = semantic;
       places.set(page, place);
-    }
+    } else if (granular) more.push({ page, chunk, semantic });
   }
-  return [...places.values()];
+  return [...places.values(), ...more];
 }
 
 function notePlaces(path: string, expression: string, chunks: Passage[]) {
@@ -196,13 +214,80 @@ function noteHit(hit: Hit, place: Place, lineAt: (offset: number) => number, lim
   ];
 }
 
-async function pageHit(hit: Hit, place: Place, expression: string) {
-  if (place.lexical) hit.pdfQuery = { expression, verbatim: false };
+async function pageHit(hit: Hit, place: Place, expression: string, input: string) {
+  if (place.lexical) hit.pdfQuery = { input, expression, verbatim: false };
   if (place.chunk)
-    hit.vectorPage = { page: place.page!, start: place.chunk.start, end: place.chunk.end };
+    hit.vectorPage = { input, page: place.page!, start: place.chunk.start, end: place.chunk.end };
   await resolveEvidence(hit, true, place.page);
-  if (!hit.page) throw new Error('PDF changed. Run ohs reindex.');
+  if (isBook(hit.path) && !hit.passage) throw new Error('Document changed. Run ohs reindex.');
+  if (!hit.page && !hit.passage) throw new Error('PDF changed. Run ohs reindex.');
 }
+
+async function literalText(path: string, page: number) {
+  const row = page ? pdfPage(path, page) : undefined;
+  const section = row ? await readSection(path, row) : undefined;
+  const text = page ? section?.text : markdownProjection(path).text;
+  if (text == null) throw new Error('Document changed. Run ohs reindex.');
+  return { row, section: section?.section, text };
+}
+
+function literalPages(path: string, input: string, expression: string, fulltext: boolean) {
+  // A token OR query can match hundreds of unrelated pages. Restrict exact
+  // verification to consecutive terms and fall back to ranked terms below.
+  const phrase = input.replaceAll('"', ' ').trim();
+  const filter = /\s/u.test(phrase) ? '"' + phrase + '"*' : expression;
+  const pages = rankedPages(path, filter, -1);
+  if (fulltext) pages.sort((a, b) => a - b);
+  return pages;
+}
+
+// Only materialize the requested batch, even in a document with millions
+// of matches. Order by physical position, including repeats on one page.
+async function literalBatch(
+  identity: NonNullable<ReturnType<typeof readNoteIdentity>>,
+  input: string,
+  expression: string,
+  options: SearchOptions,
+) {
+  const { path } = identity;
+  const { offset = 0, threshold = 0, limit = 10, snippetLength = 300, mode = 'hybrid' } = options;
+  const results: Hit[] = [];
+  let count = 0;
+  const sectioned = isSectioned(path);
+  const pages = sectioned
+    ? literalPages(path, input, expression, options.mode === 'fulltext')
+    : [0];
+  const lineAt = sectioned ? undefined : bodyLine(path);
+  for (const page of pages) {
+    const { row, section, text } = await literalText(path, page);
+    for (const { start, end } of literals(text, input)) {
+      const score = 1 / (1 + count);
+      if (score < threshold) return results;
+      if (count++ < offset) continue;
+      const hit: Hit = {
+        ...identity,
+        score,
+        snippet: '',
+        scores: { bm25: score, hybrid: mode === 'hybrid' ? score : undefined },
+      };
+      if (row) {
+        if (!section) hit.page = page;
+        focusLiteral(hit, row, text, start, end, section);
+      } else
+        noteHit(
+          hit,
+          { offset: start, length: end - start, lexical: score },
+          lineAt!,
+          snippetLength,
+        );
+      results.push(hit);
+      if (results.length === limit) return results;
+    }
+  }
+  // Keep the existing ranked fallback for prefix/token queries.
+  return count ? results : undefined;
+}
+
 export async function searchPassages(
   input: string,
   options: SearchOptions,
@@ -214,22 +299,30 @@ export async function searchPassages(
   if (!identity)
     throw new Error('Document is not indexed. Check the exact path and run ohs reindex.');
   if (!acceptsDocument(path, filter)) return [];
+  if (options.window) {
+    if (!isBook(path)) throw new Error('Expected an indexed publication');
+    const hit: Hit = {
+      ...identity,
+      ...(await windowText(path, options.window)),
+      score: 1,
+      scores: {},
+    };
+    return [hit];
+  }
   const mode = options.mode ?? 'hybrid';
   const expression = mode === 'semantic' ? '' : lexicalQuery(input, mode === 'hybrid');
-  let vector = null;
-  if (mode !== 'fulltext' && hasVecTable()) {
-    assertEmbeddingModelCompatible(activeModelName());
-    vector = await embed(input);
+  if (expression && (options.occurrences || (mode === 'fulltext' && isBook(path)))) {
+    const hits = await literalBatch(identity, input, expression, options);
+    if (hits) return hits;
   }
-  if (!vector && mode === 'semantic')
-    throw new Error('Semantic search unavailable. Check the model and run ohs reindex.');
-  const chunks = vector || !isPdf(path) ? documentChunks(path, vector) : [];
-  const places = isPdf(path)
-    ? pdfPlaces(path, input, expression, chunks)
+  const vector = await withinVector(mode, input, embed);
+  const chunks = vector || !isSectioned(path) ? documentChunks(path, vector) : [];
+  const places = isSectioned(path)
+    ? sectionPlaces(path, input, expression, chunks, isBook(path) || !!options.occurrences)
     : notePlaces(path, expression, chunks);
   const results: Hit[] = [];
-  const lineAt = isPdf(path) ? undefined : bodyLine(path);
-  for (const [place, score] of rank(places, mode === 'hybrid')) {
+  const lineAt = isSectioned(path) ? undefined : bodyLine(path);
+  for (const [place, score] of rank(places, mode === 'hybrid').slice(options.offset ?? 0)) {
     if (score < (options.threshold ?? 0)) break;
     const hit: Hit = {
       ...identity,
@@ -241,11 +334,26 @@ export async function searchPassages(
         hybrid: mode === 'hybrid' ? score : undefined,
       },
     };
-    if (place.page) await pageHit(hit, place, expression);
+    if (place.page) await pageHit(hit, place, expression, input);
     else noteHit(hit, place, lineAt!, options.snippetLength ?? 300);
     if (hit.annotation) hit.score = Math.min(1, hit.score * 1.03);
     results.push(hit);
     if (results.length === (options.limit ?? 10)) break;
   }
   return results.sort((a, b) => b.score - a.score);
+}
+
+async function withinVector(
+  mode: string,
+  input: string,
+  embed: (text: string) => Promise<Float32Array | null>,
+) {
+  let vector = null;
+  if (mode !== 'fulltext' && hasVecTable()) {
+    assertEmbeddingModelCompatible(activeModelName());
+    vector = await embed(input);
+  }
+  if (!vector && mode === 'semantic')
+    throw new Error('Semantic search unavailable. Check the model and run ohs reindex.');
+  return vector;
 }

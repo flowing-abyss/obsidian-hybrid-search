@@ -76,7 +76,9 @@ export function createWikiTargetResolver(notes: readonly WikiNote[]) {
 
   return (raw: string, fromPath: string): string | undefined => {
     const target = normalizeNotePath(raw);
-    const file = /\.(?:md|pdf)$/i.test(target) ? target : target + '.md';
+    // Preserve an explicit attachment extension when the catalog contains it.
+    const named = byName.has(path.posix.basename(target).toLowerCase());
+    const file = named || /\.md$/i.test(target) ? target : target + '.md';
     const folder = path.posix.dirname(fromPath);
     if (file.startsWith('./') || file.startsWith('../'))
       return exact(path.posix.join(folder, file), fromPath);

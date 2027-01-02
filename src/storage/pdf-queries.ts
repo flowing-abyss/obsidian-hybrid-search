@@ -1,3 +1,4 @@
+import { extension } from '../contracts/documents.js';
 import { getDb, getStoredEmbeddingDim, hasVecTable } from './db.js';
 import { hasPages } from './pdf-index.js';
 import { prepareRead } from './read-statement.js';
@@ -11,7 +12,7 @@ export function pdfCoverage() {
   if (!hasPages(db)) return {};
   const stats = db
     .prepare(
-      'SELECT count(*) AS pages,count(DISTINCT note_id) AS documents,sum(ocr) AS ocr_pages,sum(unreadable) AS unreadable_pages FROM pdf_pages',
+      "SELECT count(*) AS pages,count(DISTINCT note_id) AS documents,sum(ocr) AS ocr_pages,sum(unreadable) AS unreadable_pages FROM pdf_pages p JOIN notes n ON n.id=p.note_id WHERE lower(substr(n.path,-4))='.pdf'",
     )
     .get() as { pages: number; unreadable_pages: number };
   const partial = db
@@ -19,9 +20,23 @@ export function pdfCoverage() {
       'SELECT n.path,count(*) AS pages FROM pdf_pages p JOIN notes n ON n.id=p.note_id WHERE p.unreadable<>0 GROUP BY n.path ORDER BY n.path LIMIT 50',
     )
     .all();
-  return stats.pages
-    ? { pdf: { ...stats, ...(partial.length ? { partial, retry: 'ohs reindex --errors' } : {}) } }
+  const formats: Record<string, number> = {};
+  const rows = db
+    .prepare("SELECT n.path FROM notes n WHERE n.hash LIKE 'publication-%:%'")
+    .iterate();
+  for (const row of rows as Iterable<{ path: string }>) {
+    const key = extension(row.path);
+    if (key) formats[key] = (formats[key] ?? 0) + 1;
+  }
+  const documents: { documents?: Record<string, number>; pdf?: never } = Object.keys(formats).length
+    ? { documents: formats }
     : {};
+  return stats.pages
+    ? {
+        ...documents,
+        pdf: { ...stats, ...(partial.length ? { partial, retry: 'ohs reindex --errors' } : {}) },
+      }
+    : documents;
 }
 
 export function previousPdfInputs(path: string) {
@@ -55,6 +70,7 @@ export interface PageRow {
   unreadable: number;
   parts: string | null;
   source: string;
+  version: string;
   excerpt: string;
 }
 
@@ -65,7 +81,7 @@ export function pdfPage(path: string, page: number) {
   const extra = details ? ' LEFT JOIN pdf_details d ON d.page_id=p.id' : '';
   return prepareRead<PageRow>(
     db,
-    `SELECT p.*,n.hash AS source,n.excerpt${details ? ',d.marks,d.recognized' : ''} FROM pdf_pages p JOIN notes n ON p.note_id=n.id${extra}
+    `SELECT p.*,n.hash AS source,n.hash || ':' || n.content_hash AS version,n.excerpt${details ? ',d.marks,d.recognized' : ''} FROM pdf_pages p JOIN notes n ON p.note_id=n.id${extra}
  WHERE n.path=? AND p.page=?`,
   ).get(path, page);
 }

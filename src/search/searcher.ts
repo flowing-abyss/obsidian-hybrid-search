@@ -10,6 +10,14 @@ import { isPdf } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
 import {
+  extension,
+  isBook,
+  isSectioned,
+  type DocumentExtension,
+  type DocumentWindow,
+  type PassageTarget,
+} from '../contracts/documents.js';
+import {
   buildFilterPredicate,
   hasFilterValue,
   type FilterPredicate,
@@ -111,6 +119,8 @@ interface MatchAnchor {
 }
 
 export interface SearchResult {
+  passage?: PassageTarget;
+  window?: Omit<DocumentWindow, 'length'> & { total: number };
   line?: number;
   annotation?: string;
   page?: number;
@@ -143,12 +153,12 @@ function documentFilter(options: SearchOptions, mode?: 'filter-only') {
   const predicate = buildFilterPredicate(options, mode);
   const clauses = [];
   if (options.pdf === false && hasIndexedPdf()) clauses.push("lower(substr(n.path,-4)) <> '.pdf'");
-  if (options.ext)
-    clauses.push(
-      options.ext === 'md'
-        ? "lower(substr(n.path,-3)) = '.md'"
-        : "lower(substr(n.path,-4)) = '.pdf'",
-    );
+  if (options.documents === false && hasIndexedPdf())
+    clauses.push("(lower(substr(n.path,-3)) = '.md' OR lower(substr(n.path,-4)) = '.pdf')");
+  if (options.ext) {
+    clauses.push('lower(substr(n.path, -?)) = ?');
+    predicate.params.push(options.ext.length + 1, '.' + options.ext);
+  }
   if (!clauses.length) return predicate;
   const clause = clauses.join(' AND ');
   return {
@@ -162,7 +172,11 @@ export interface SearchOptions {
   /** Legacy IPC clients can only render Markdown. Filter before taking top K. */
   pdf?: boolean;
   within?: string;
-  ext?: 'md' | 'pdf';
+  ext?: DocumentExtension;
+  documents?: boolean;
+  offset?: number;
+  window?: DocumentWindow;
+  occurrences?: boolean;
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
   scope?: string | string[];
   limit?: number;
@@ -189,11 +203,13 @@ export interface SearchOptions {
 }
 
 interface RawResult {
+  passage?: PassageTarget;
+  window?: Omit<DocumentWindow, 'length'> & { total: number };
   annotation?: string;
   page?: number;
   pages?: number[];
-  vectorPage?: { page: number; start: number; end: number };
-  pdfQuery?: { expression: string; verbatim: boolean };
+  vectorPage?: { input?: string; page: number; start: number; end: number };
+  pdfQuery?: { input: string; expression: string; verbatim: boolean };
   loadVector?: (result: RawResult) => void;
   previewVector?: { load: (result: RawResult) => void; last: boolean };
   loadLexical?: (result: RawResult) => void;
@@ -355,8 +371,8 @@ export function searchBm25(
         loadLexical: (result) => {
           // A zero semantic score can still supply the last preview when
           // only an earlier reformulation matched the lexical index.
-          if (isPdf(row.path)) {
-            result.pdfQuery = { expression, verbatim: phrase !== undefined };
+          if (isSectioned(row.path)) {
+            result.pdfQuery = { input: query, expression, verbatim: phrase !== undefined };
             return;
           }
           const keepVector = result.scores.semantic || result.previewVector?.last;
@@ -430,13 +446,14 @@ function loadMatch(result: RawResult, reranking = false) {
 
 async function loadPdfMatches(results: RawResult[], preview = true) {
   for (const raw of results) {
-    if (!isPdf(raw.path)) continue;
+    if (!isSectioned(raw.path)) continue;
     loadMatch(raw);
     try {
       await resolveEvidence(raw, preview);
     } catch (error) {
       reportFallback(
-        'PDF preview unavailable. Check the original file and reindex. ' +
+        (isBook(raw.path) ? 'Document' : 'PDF') +
+          ' preview unavailable. Check the original file and reindex. ' +
           (error instanceof Error ? error.message : ''),
       );
     }
@@ -680,6 +697,7 @@ function searchVector(
   limit: number,
   predicate?: FilterPredicate,
   excludeLinkedFrom?: string,
+  input?: string,
 ): RawResult[] {
   if (!hasVecTable()) return [];
 
@@ -707,10 +725,10 @@ function searchVector(
           score: similarity,
           scores: { semantic: similarity },
           loadVector: (result: RawResult) => {
-            if (row.page && isPdf(row.path)) {
+            if (row.page && isSectioned(row.path)) {
               if (queryEmbedding instanceof Float32Array)
                 passageQueries.set(result, queryEmbedding);
-              result.vectorPage = { page: row.page, start: row.start, end: row.end };
+              result.vectorPage = { input, page: row.page, start: row.start, end: row.end };
               return;
             }
             const fragment = readFragment(row);
@@ -813,7 +831,7 @@ function uniquePhrase(
   // Never apply the literal vote to a short or ambiguous prefix.
   if (
     words.length < 3 &&
-    !(lexical.length === 1 && isPdf(lexical[0]!.path) && words.join('').length >= 5)
+    !(lexical.length === 1 && isSectioned(lexical[0]!.path) && words.join('').length >= 5)
   )
     return [];
   const phrase = '"' + words.join(' ') + '"';
@@ -1228,7 +1246,10 @@ function cacheKey(input: string, options: SearchOptions): string {
   const rerankStr = options.rerank ? config.rerankerModel : '';
   const queriesStr = options.queries && options.queries.length > 1 ? options.queries.join('|') : '';
   const anchorsStr =
-    (options.ext ?? '') + (options.anchors ? 'a' : '') + (options.pdf === false ? 'm' : '');
+    (options.documents === false ? 'legacy' : '') +
+    (options.ext ?? '') +
+    (options.anchors ? 'a' : '') +
+    (options.pdf === false ? 'm' : '');
   // Two-component version:
   //   getDbVersion() — shared via SQLite settings; any process that modifies the DB
   //                    bumps it, invalidating caches in all other processes.
@@ -1255,6 +1276,8 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   const noLimit = limit === 0;
   const snippetLength = options.snippetLength ?? 300;
 
+  if ((options.window || options.offset || options.occurrences) && options.within === undefined)
+    throw new Error('An exact path is required for passage requests.');
   if (options.within !== undefined) {
     const hits = await searchPassages(input, options, documentFilter(options), embedQuery);
     const file = hits[0]?.path;
@@ -1265,7 +1288,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
       throw new Error('Document changed. Run ohs reindex.');
     return hits.map((hit, index) => {
       const result = toSearchResult(hit);
-      result.snippet = capSnippet(hit.snippet, snippetLength, hit.hit);
+      if (!hit.window) result.snippet = capSnippet(hit.snippet, snippetLength, hit.hit);
       result.rank = index + 1;
       return result;
     });
@@ -1279,7 +1302,8 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   // causing `ohs "some/path.md"` and `ohss "some/path.md"` to return identical results.
   const isPathLookup =
     options.notePath !== undefined ||
-    (options.related === true && (input.includes('/') || input.endsWith('.md') || isPdf(input)));
+    (options.related === true &&
+      (input.includes('/') || input.endsWith('.md') || isSectioned(input)));
   let resolvedPath = options.notePath ?? input;
   if (isPathLookup) {
     const resolution = resolveNotePath(resolvedPath);
@@ -1301,11 +1325,12 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     const fmStr = Array.isArray(options.frontmatter)
       ? options.frontmatter.join(',')
       : (options.frontmatter ?? '');
-    const key = `related${options.ext ?? ''}${options.pdf === false ? 'm' : ''}\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
+    const key = `related${options.documents === false ? 'legacy' : ''}${options.ext ?? ''}${options.pdf === false ? 'm' : ''}\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
     const cached = cachedResults(key);
     if (cached) return cached;
     let related = searchRelated(resolvedPath, maxDepth, direction, snippetLength, linkType);
-    if (options.ext) related = related.filter((r) => isPdf(r.path) === (options.ext === 'pdf'));
+    if (options.ext) related = related.filter((r) => extension(r.path) === options.ext);
+    if (options.documents === false) related = related.filter((r) => !isBook(r.path));
     if (options.pdf === false) related = related.filter((r) => !isPdf(r.path));
     // Apply scope, tag, and frontmatter filters (related bypasses the normal pipeline)
     if (hasFilterValue(options.scope)) {
@@ -1327,7 +1352,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     }
     const fallbackSnippets = getSnippetFallbacks(
       // Only a verified PDF page may supply a PDF excerpt. Keep link context from the referring note.
-      related.filter((r) => !r.snippet && !isPdf(r.path)).map((r) => r.path),
+      related.filter((r) => !r.snippet && !isSectioned(r.path)).map((r) => r.path),
       snippetLength,
     );
     // A longer excerpt from the destination would hide the actual source link.
@@ -1458,7 +1483,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
 
   let selected = applyThreshold(results, threshold);
   if (!noLimit) selected = selected.slice(0, limit);
-  if (selected.some((r) => isPdf(r.path))) await loadPdfMatches(selected, snippetLength > 0);
+  if (selected.some((r) => isSectioned(r.path))) await loadPdfMatches(selected, snippetLength > 0);
   // Preserve the best evidence and lexical alternatives. Limit exact
   // follow-up to the leading two documents, never the whole candidate pool.
   for (const hit of selected.slice(0, 2)) {
@@ -1486,7 +1511,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     const missing: string[] = [];
     for (const raw of filteredResults) {
       loadMatch(raw);
-      if (isPdf(raw.path)) continue;
+      if (isSectioned(raw.path)) continue;
       if (options.anchors) focusMarkdownPassage(raw, snippetLength);
       for (const anchor of [raw.semanticAnchor, raw.bm25Anchor]) {
         if (!anchor) continue;
@@ -1590,7 +1615,7 @@ function fetchMissingChunkTexts(candidates: RawResult[]): void {
   const missingPaths = Array.from(
     new Set(
       candidates
-        .filter((candidate) => !candidate.chunkText && !isPdf(candidate.path))
+        .filter((candidate) => !candidate.chunkText && !isSectioned(candidate.path))
         .map((candidate) => candidate.path),
     ),
   );
@@ -1621,7 +1646,7 @@ async function applyRerank(
   try {
     const candidates = results.slice(0, candidateLimit);
     for (const candidate of candidates) loadMatch(candidate, true);
-    if (candidates.some((r) => isPdf(r.path))) await loadPdfMatches(candidates);
+    if (candidates.some((r) => isSectioned(r.path))) await loadPdfMatches(candidates);
     fetchMissingChunkTexts(candidates); // sync — better-sqlite3 has no async API
     const rerankScores = await reranker.scoreAll(
       query,
@@ -1706,7 +1731,7 @@ async function searchByQuery(
     // If embedding permanently failed after retries, return empty rather than
     // polluting results with uniform zero-vector scores.
     if (!f32) return [];
-    return searchVector(f32, modelName, limit, predicate);
+    return searchVector(f32, modelName, limit, predicate, undefined, query);
   }
 
   // hybrid: RRF fusion of all three
@@ -1723,7 +1748,8 @@ async function searchByQuery(
   try {
     assertEmbeddingModelCompatible(modelName);
     const f32 = await embedQuery(query);
-    if (f32) vectorResults = searchVector(f32, modelName, candidateLimit, predicate);
+    if (f32)
+      vectorResults = searchVector(f32, modelName, candidateLimit, predicate, undefined, query);
   } catch (error) {
     if (!(error instanceof EmbeddingModelMismatchError)) throw error;
     reportFallback(`Vector search failed: ${error.message}`);

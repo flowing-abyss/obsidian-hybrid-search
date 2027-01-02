@@ -212,10 +212,10 @@ describe('scanVault', () => {
     assert.ok(files.some((f) => f.endsWith('found.md')));
   });
 
-  it('ignores non-markdown files', () => {
-    writeFileSync(path.join(vaultDir, 'readme.txt'), 'text');
+  it('ignores unsupported formats', () => {
+    writeFileSync(path.join(vaultDir, 'readme.rtf'), 'text');
     const files = scanVault();
-    assert.ok(!files.some((f) => f.endsWith('readme.txt')));
+    assert.ok(!files.some((f) => f.endsWith('readme.rtf')));
   });
 
   it('recurses into subdirectories', () => {

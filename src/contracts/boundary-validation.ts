@@ -1,4 +1,5 @@
 import { z, type ZodError } from 'zod';
+import { extensions } from './documents.js';
 
 const SearchModeSchema = z.enum(['hybrid', 'semantic', 'fulltext', 'title']);
 const DirectionSchema = z.enum(['outgoing', 'backlinks', 'both']);
@@ -7,6 +8,20 @@ const FiniteNumberSchema = z.number().finite();
 const NonNegativeIntegerSchema = FiniteNumberSchema.int().min(0);
 const ThresholdSchema = FiniteNumberSchema.min(0).max(1);
 
+const publicationOptions = {
+  documents: z.boolean().optional(),
+  occurrences: z.boolean().optional(),
+  offset: NonNegativeIntegerSchema.optional(),
+  window: z
+    .object({
+      section: NonNegativeIntegerSchema,
+      start: NonNegativeIntegerSchema,
+      length: NonNegativeIntegerSchema.min(1).max(32768),
+      version: z.string().min(1).max(256),
+    })
+    .optional(),
+  ext: z.enum(extensions).optional(),
+};
 export const SearchOptionsBoundarySchema = z.object({
   mode: SearchModeSchema.optional(),
   scope: z.unknown().optional(),
@@ -24,7 +39,7 @@ export const SearchOptionsBoundarySchema = z.object({
   queries: z.array(z.string()).optional(),
   anchors: z.boolean().optional(),
   pdf: z.boolean().optional(),
-  ext: z.enum(['md', 'pdf']).optional(),
+  ...publicationOptions,
   within: z.string().min(1).optional(),
 });
 
@@ -46,7 +61,7 @@ export const SearchToolArgumentsSchema = z.object({
   rerank: z.boolean().optional(),
   anchors: z.boolean().optional(),
   pdf: z.boolean().optional(),
-  ext: z.enum(['md', 'pdf']).optional(),
+  ...publicationOptions,
   within: z.string().min(1).optional(),
 });
 

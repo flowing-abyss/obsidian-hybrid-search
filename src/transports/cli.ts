@@ -8,6 +8,12 @@ import { promisify } from 'node:util';
 import pc from 'picocolors';
 import { isPdf } from '../content/pdf.js';
 import { parseCliIntegerOption, parseCliNumberOption } from '../contracts/boundary-validation.js';
+import {
+  extensions,
+  isBook,
+  type DocumentExtension,
+  type PassageTarget,
+} from '../contracts/documents.js';
 import { getChunkPolicyStatus, getIndexContextLength } from '../indexing/chunk-policy.js';
 import { createIndexService, openIndexDatabase } from '../indexing/index-service.js';
 import { createIndexProgress, formatDuration } from '../indexing/indexer.js';
@@ -122,7 +128,13 @@ function targetState(result: { path: string; page?: number; annotation?: string;
 }
 async function openInObsidian(
   vaultPath: string,
-  results: { path: string; page?: number; annotation?: string; line?: number }[],
+  results: {
+    path: string;
+    passage?: PassageTarget;
+    page?: number;
+    annotation?: string;
+    line?: number;
+  }[],
 ): Promise<void> {
   const vault = 'vault=' + path.basename(vaultPath);
   const executable =
@@ -133,12 +145,36 @@ async function openInObsidian(
     const file = result.path.normalize('NFC');
     if (!file) continue;
     const page = result.page;
-    if ((validLocation(page) && isPdf(file)) || (validLocation(result.line) && !isPdf(file))) {
+    if (
+      isBook(file) ||
+      (validLocation(page) && isPdf(file)) ||
+      (validLocation(result.line) && !isPdf(file))
+    ) {
       const state = targetState(result);
       // The CLI's open command treats #page= as part of the filename. Only
       // base64 data enters the fixed script; vault names travel as argv.
       const encoded = Buffer.from(file).toString('base64');
-      const code = `(async()=>{const f=app.vault.getFileByPath(new TextDecoder().decode(Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))));if(!f)throw Error('Missing document');await app.workspace.getLeaf('tab').openFile(f,{eState:${state}});return 'ohs-opened'})()`;
+      const passage = Buffer.from(JSON.stringify(result.passage ?? null)).toString('base64');
+      const code = `(async()=>{
+        const decode=s=>new TextDecoder().decode(Uint8Array.from(atob(s),c=>c.charCodeAt(0)));
+        const f=app.vault.getFileByPath(decode('${encoded}'));
+        if(!f)throw Error('Missing document');
+        let service;
+        document.dispatchEvent(new CustomEvent('abyss-documents:preview-v1',{detail:v=>service=v}));
+        if(/^docx$/i.test(f.extension)&&service?.canOpen&&!service.canOpen(f)){
+          const controller=new AbortController();
+          try{await service.open(f,controller.signal)}catch{console.warn('DOCX preview unavailable. Using the system application.')}finally{controller.abort()}
+        }
+        if(/^docx?$/i.test(f.extension)&&!service?.canOpen?.(f)){
+          await app.openWithDefaultApp(f.path);
+        }else{
+          const passage=JSON.parse(decode('${passage}'));
+          const eState=${isBook(file) ? '{}' : state};
+          if(passage)Object.assign(eState,{hybridSearchPath:f.path,hybridSearchSection:passage.section,hybridSearchPassage:passage});
+          const leaf=app.workspace.getLeavesOfType('abyss-document-view').find(l=>l.getViewState().state?.file===f.path)||app.workspace.getLeaf('tab');
+          await leaf.openFile(f,{active:true,eState});
+        }
+        return 'ohs-opened'})()`.replaceAll('\n', ' ');
       try {
         const { stdout } = await execAsync(executable, [vault, 'eval', 'code=' + code], {
           timeout: 10000,
@@ -147,7 +183,8 @@ async function openInObsidian(
       } catch {
         // Older hosts can still open the file through the normal command.
       }
-      if (!page) console.error('Line navigation unavailable. Opening the note.');
+      if (isBook(file)) console.error('Passage navigation unavailable. Opening the document.');
+      else if (!page) console.error('Line navigation unavailable. Opening the note.');
       else console.error(`Page navigation unavailable. Open [[${file}#page=${page}]]`);
     }
     try {
@@ -168,7 +205,7 @@ async function openInObsidian(
 interface SearchOpts {
   path?: string;
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
-  ext?: 'md' | 'pdf';
+  ext?: DocumentExtension;
   within?: string;
   scope: string[];
   folder: string[];
@@ -468,8 +505,8 @@ program
     '--path <path>',
     'Note path for semantic similarity search; with --related, traverses links/backlinks',
   )
-  .option('--within <file>', 'Rank passages in one exact vault-relative Markdown or PDF path')
-  .option('--ext <format>', 'Restrict results to md or pdf')
+  .option('--within <file>', 'Rank passages in one exact vault-relative file')
+  .option('--ext <format>', 'Restrict results to ' + extensions.join(', '))
   .option(
     '--scope <scope>',
     'Limit to subfolder(s). Repeatable; prefix with "-" to exclude',
@@ -538,8 +575,8 @@ program
       opts.tag.length > 0 ||
       scopeFilters.length > 0 ||
       opts.ext !== undefined;
-    if (opts.ext !== undefined && opts.ext !== 'md' && opts.ext !== 'pdf')
-      failCliValidation(new Error('Expected --ext md or pdf'));
+    if (opts.ext !== undefined && !extensions.includes(opts.ext))
+      failCliValidation(new Error('Expected --ext ' + extensions.join(', ')));
     if (!effectiveInput && !hasFilters) {
       program.help();
       return;
@@ -583,6 +620,7 @@ program
       results = await search(effectiveInput ?? '', {
         mode: opts.mode,
         within: opts.within,
+        occurrences: Boolean(opts.within),
         ext: opts.ext,
         scope: scopeFilters.length > 0 ? scopeFilters : undefined,
         limit: parsedLimit,
@@ -739,6 +777,8 @@ function readRaw(paths: string[]): void {
       continue;
     }
     statNoteSource(config.vaultPath, fullPath);
+    if (isBook(fullPath))
+      throw new Error('Raw document output is disabled. Use search --within instead.');
     if (isPdf(fullPath))
       throw new Error('Binary PDF output is disabled. Use ohs read with --page instead.');
     const raw = readFileSync(fullPath, 'utf-8');
@@ -890,7 +930,12 @@ const serveCommand = program
         // correctly regardless of arrival order.
         void handleStdioLine(
           line,
-          (query, options) => search(query, { ...options, pdf: options?.pdf === true }),
+          (query, options) =>
+            search(query, {
+              ...options,
+              pdf: options?.pdf === true,
+              documents: options?.documents === true,
+            }),
           (s) => process.stdout.write(s + '\n'),
           async () => {
             const contextLength = await getIndexContextLength();

@@ -56,11 +56,17 @@ const MATRIX: { rel: string; body: string; indexed: boolean; why: string }[] = [
     why: 'include wildcard only matches notes',
   },
   { rel: 'wide/notes/x.md', body: '# Kept', indexed: true, why: 'include wildcard matches notes' },
+  ...['txt', 'html', 'htm', 'fb2', 'epub', 'mobi', 'prc', 'azw3', 'DOC', 'docx'].map((ext) => ({
+    rel: 'library/File.' + ext,
+    body: 'test',
+    indexed: true,
+    why: 'supported format',
+  })),
 ];
 
-// Non-.md files: never indexed, and the watcher must not watch them either
+// Unsupported files: never indexed, and the watcher must not watch them either
 // (except .gitignore, handled as a documented exception below).
-const NON_MD = ['readme.txt', 'diagram.canvas'];
+const UNSUPPORTED = ['readme.rtf', 'diagram.canvas'];
 
 const abs = (rel: string): string => path.join(vaultDir, rel);
 const toRel = (full: string): string => path.relative(vaultDir, full).split(path.sep).join('/');
@@ -81,7 +87,7 @@ beforeAll(async () => {
   writeFileSync(abs('open/.gitignore'), '!cache/\n');
   writeFileSync(abs('wide/.gitignore'), '*\n');
   writeFileSync(abs('wide/nothing/.gitignore'), '!x.md\n');
-  for (const rel of NON_MD) writeFileSync(abs(rel), 'x');
+  for (const rel of UNSUPPORTED) writeFileSync(abs(rel), 'x');
 
   vi.resetModules();
   storage = await import('../src/storage/db.js');
@@ -115,8 +121,8 @@ describe('scanVault selects exactly the intended notes', () => {
     });
   }
 
-  it('excludes non-markdown files', () => {
-    for (const rel of NON_MD) {
+  it('excludes unsupported files', () => {
+    for (const rel of UNSUPPORTED) {
       assert.equal(scanSet.has(rel), false, `${rel} must not be scanned`);
     }
   });
@@ -135,8 +141,8 @@ describe('watcher ignored() predicate matches scanVault (no silent divergence)',
     });
   }
 
-  it('non-markdown files are not watched', () => {
-    for (const rel of NON_MD) {
+  it('unsupported files are not watched', () => {
+    for (const rel of UNSUPPORTED) {
       assert.equal(ignored(abs(rel)), true, `${rel} must be ignored by the watcher`);
     }
   });

@@ -137,7 +137,7 @@ export function createNoteSourceReader(vaultPath: string): NoteSourceReader {
       }
     },
     read(notePath) {
-      if (/\.pdf$/i.test(notePath)) return null;
+      if (!/\.md$/i.test(notePath)) return null;
       const entry = locate(notePath);
       return entry ? readFile(entry.file, notePath) : null;
     },

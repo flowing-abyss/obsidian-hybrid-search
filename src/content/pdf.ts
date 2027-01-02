@@ -3,6 +3,7 @@ import type { ContentProjection } from './content-ignore.js';
 import type { ExtractedDocument, PdfMark, PdfSpan } from './document.js';
 import { projectionParts } from './document.js';
 import { recognize, type Raster } from './ocr.js';
+import { DocumentExtractionError } from './publication.js';
 
 export const pdfVersion = 'pdfium-3.0.1-tess7-annotations-v2';
 export const pdfLimit = 192 * 1024 * 1024;
@@ -158,7 +159,7 @@ export async function extractPdf(
 
 // Only extraction failures may be isolated during a staged rebuild. Filters,
 // embedding providers, storage and cancellation must still abort publication.
-export class PdfExtractionError extends Error {}
+export class PdfExtractionError extends DocumentExtractionError {}
 
 export async function pdfDocument(
   data: Uint8Array,

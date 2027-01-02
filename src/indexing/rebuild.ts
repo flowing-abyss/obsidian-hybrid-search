@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { PdfExtractionError } from '../content/pdf.js';
+import { DocumentExtractionError } from '../content/publication.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { activeModelName, getEmbeddingDim, primeEmbeddingDim } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
@@ -35,9 +35,9 @@ import {
   type IndexRunContext,
 } from './indexer.js';
 
-type FailedPdfs = Map<string, { fingerprint: string; error: PdfExtractionError }>;
+type FailedDocuments = Map<string, { fingerprint: string; error: DocumentExtractionError }>;
 
-function reportUnreadable(unreadable: FailedPdfs) {
+function reportUnreadable(unreadable: FailedDocuments) {
   const errors = Array.from(unreadable, ([file, { error }]) => ({
     path: file,
     error: error.message,
@@ -45,13 +45,13 @@ function reportUnreadable(unreadable: FailedPdfs) {
   if (errors.length) {
     for (const entry of errors) process.stderr.write(`  ${entry.path}: ${entry.error}\n`);
     process.stderr.write(
-      'PDF coverage is partial. Check ohs status and retry with ohs reindex --errors.\n',
+      'Document coverage is partial. Check ohs status and retry with ohs reindex --errors.\n',
     );
   }
   return errors;
 }
 
-function recordUnreadable(run: IndexRunContext, unreadable: FailedPdfs) {
+function recordUnreadable(run: IndexRunContext, unreadable: FailedDocuments) {
   for (const [file, failed] of unreadable)
     recordIndexFailure(run.lease, file, 'index', failed.fingerprint, failed.error);
 }
@@ -103,7 +103,7 @@ export async function rebuildIndex(
       const policy = createIgnorePolicy();
       const prior = new Map(readRebuildNotes(id).map((row) => [row.note.path, row]));
       const present = new Set<string>();
-      const unreadable: FailedPdfs = new Map();
+      const unreadable: FailedDocuments = new Map();
       for (let i = 0; i < files.length; i += config.batchSize) {
         const outcomes = await Promise.allSettled(
           files.slice(i, i + config.batchSize).map(async (file) => {
@@ -134,7 +134,7 @@ export async function rebuildIndex(
               true,
             ).catch((error: unknown) => {
               run.signal.throwIfAborted();
-              if (!(error instanceof PdfExtractionError)) throw error;
+              if (!(error instanceof DocumentExtractionError)) throw error;
               // Never publish an older staged edition for a failed replacement.
               unreadable.set(relative, {
                 error,
