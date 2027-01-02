@@ -60,9 +60,11 @@ import {
 } from './content-filter.js';
 import { assertIndexRun, prepareDocument } from './document.js';
 import { reportIndexProgress, type IndexRunContext as OwnerRunContext } from './index-owner.js';
+import { createFileIndicator, terminalWidth } from './index-terminal.js';
 import { retryIndexWrite } from './index-write.js';
 
 export interface IndexRunContext extends OwnerRunContext {
+  trackFile?: (file: string) => () => void;
   chunkPolicy?: ChunkPolicy;
   readonly contentFilter?: ContentFilter;
   readonly contentPolicySignature?: string;
@@ -320,8 +322,16 @@ export async function prepareIndexFile(
 // The Markdown batch size is unrelated to the memory cost of a long book.
 let pdfQueue = Promise.resolve();
 function prepareIndexFileWithSource(...args: Parameters<typeof prepareSource>) {
-  if (!isPdf(args[1])) return prepareSource(...args);
-  const job = pdfQueue.then(() => prepareSource(...args));
+  // A queued PDF may spend minutes waiting for another book. Only report it
+  // once it owns the slot, through extraction and the last embedding batch.
+  const prepare = () => {
+    const [run, file] = args;
+    if (!run.trackFile) return prepareSource(...args);
+    const done = run.trackFile(toPhysicalRelativePath(file));
+    return prepareSource(...args).finally(done);
+  };
+  if (!isPdf(args[1])) return prepare();
+  const job = pdfQueue.then(prepare);
   pdfQueue = job.then(
     () => {},
     () => {},
@@ -787,14 +797,20 @@ const ETA_WARMUP_BATCHES = 3;
 
 export function renderProgressLine(processed: number, total: number, etaStr: string): string {
   const pct = total > 0 ? processed / total : 1;
-  const filled = Math.round(pct * PROGRESS_BAR_WIDTH);
-  const bar = '█'.repeat(filled) + '░'.repeat(PROGRESS_BAR_WIDTH - filled);
   const pctLabel = `${Math.round(pct * 100)}%`.padStart(4);
-  return `  ${bar}  ${pctLabel} (${processed}/${total} notes)${etaStr}`;
+  const width = terminalWidth();
+  const counts = `${pctLabel} (${processed}/${total} notes)`;
+  const label = counts.length + etaStr.length + 10 <= width ? counts + etaStr : counts;
+  const size = Math.min(PROGRESS_BAR_WIDTH, width - label.length - 4);
+  if (size < 3) return (counts.length <= width ? counts : pctLabel.trim()).slice(0, width);
+  const filled = Math.round(pct * size);
+  const bar = '█'.repeat(filled) + '░'.repeat(size - filled);
+  return `  ${bar}  ${label}`;
 }
 
 export function createIndexProgress(total: number, header: string) {
   const isTTY = process.stderr.isTTY === true;
+  const indicator = isTTY ? createFileIndicator() : undefined;
   const logEvery = Math.max(config.batchSize, Math.floor(total / 10));
   let completedBatches = 0;
   process.stderr.write(`${header}\n`);
@@ -802,7 +818,8 @@ export function createIndexProgress(total: number, header: string) {
   const startTime = Date.now();
 
   return {
-    update(processed: number): void {
+    trackFile: indicator?.trackFile,
+    update(this: void, processed: number): void {
       completedBatches++;
       const elapsedSec = (Date.now() - startTime) / 1000;
       const rate = elapsedSec > 0 ? processed / elapsedSec : 0;
@@ -820,7 +837,7 @@ export function createIndexProgress(total: number, header: string) {
       }
     },
     finish(): void {
-      if (isTTY) process.stderr.write('\n');
+      indicator?.finish();
     },
   };
 }
@@ -867,6 +884,7 @@ export async function indexVaultSync(
   const progress = createIndexProgress(files.length, header);
   const startTime = Date.now();
 
+  run.trackFile = progress.trackFile;
   try {
     for (let i = 0; i < files.length; i += config.batchSize) {
       const batch = files.slice(i, i + config.batchSize);
@@ -886,6 +904,7 @@ export async function indexVaultSync(
       progress.update(processed);
     }
   } finally {
+    run.trackFile = undefined;
     progress.finish();
   }
   const elapsed = formatDuration((Date.now() - startTime) / 1000);

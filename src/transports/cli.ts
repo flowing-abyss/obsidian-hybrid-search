@@ -10,7 +10,7 @@ import { isPdf } from '../content/pdf.js';
 import { parseCliIntegerOption, parseCliNumberOption } from '../contracts/boundary-validation.js';
 import { getChunkPolicyStatus, getIndexContextLength } from '../indexing/chunk-policy.js';
 import { createIndexService, openIndexDatabase } from '../indexing/index-service.js';
-import { formatDuration, renderProgressLine } from '../indexing/indexer.js';
+import { createIndexProgress, formatDuration } from '../indexing/indexer.js';
 import { activeModelName, primeEmbeddingDim } from '../inference/embedder.js';
 import { MAX_CPU_THREADS, saveCpuThreads } from '../inference/inference-settings.js';
 import { enableModelDownloadProgress } from '../inference/model-download-progress.js';
@@ -212,17 +212,23 @@ async function reindexFailedNotes(): Promise<void> {
   }
 
   const noun = paths.length === 1 ? 'note' : 'notes';
-  process.stderr.write(`Repairing ${String(paths.length)} ${noun} with indexing errors...\n`);
-
-  const isTTY = process.stderr.isTTY === true;
+  const header = `Repairing ${String(paths.length)} ${noun} with indexing errors...`;
+  const progress = process.stderr.isTTY ? createIndexProgress(paths.length, header) : undefined;
+  if (!progress) process.stderr.write(header + '\n');
   const startTime = Date.now();
-  const result = await cliIndexer.reindexFiles(paths, (processed, total) => {
-    if (isTTY) process.stderr.write(`\r\x1b[2K${renderProgressLine(processed, total, '')}`);
-    else
-      process.stderr.write(`${processed}/${total} (${Math.round((processed / total) * 100)}%)\n`);
-  });
+  const result = await cliIndexer
+    .reindexFiles(
+      paths,
+      progress?.update ??
+        ((processed, total) => {
+          process.stderr.write(
+            `${processed}/${total} (${Math.round((processed / total) * 100)}%)\n`,
+          );
+        }),
+      progress?.trackFile,
+    )
+    .finally(() => progress?.finish());
   const failures = result.errors;
-  if (isTTY) process.stderr.write('\n');
 
   const remaining = getNotesNeedingRepair();
   const repaired = paths.length - remaining.length;

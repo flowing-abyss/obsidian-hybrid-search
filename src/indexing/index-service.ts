@@ -127,6 +127,7 @@ export interface IndexService {
   reindexFiles(
     paths: string[],
     onProgress?: (processed: number, total: number) => void,
+    trackFile?: IndexRunContext['trackFile'],
   ): Promise<IndexResult>;
 }
 
@@ -344,9 +345,10 @@ export function createIndexService(): IndexService {
         unreapedFilter = undefined;
       }
     },
-    reindexFiles(paths, onProgress) {
+    reindexFiles(paths, onProgress, trackFile) {
       return runExplicitIndex(async (run) => {
         const contextLength = await prepareContentOwner(run, true);
+        run.trackFile = trackFile;
         const result: IndexResult = { indexed: 0, skipped: 0, errors: [] };
         reportIndexProgress(run, paths.length, 0);
         for (const [index, notePath] of paths.entries()) {

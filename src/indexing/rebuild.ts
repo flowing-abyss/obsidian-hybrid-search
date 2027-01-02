@@ -99,6 +99,7 @@ export async function rebuildIndex(
         files.length,
         pass === 0 ? 'Reindexing vault...' : 'Checking changed notes...',
       );
+      preparationRun.trackFile = progress.trackFile;
       const policy = createIgnorePolicy();
       const prior = new Map(readRebuildNotes(id).map((row) => [row.note.path, row]));
       const present = new Set<string>();
