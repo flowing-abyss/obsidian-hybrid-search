@@ -40,6 +40,46 @@ afterAll(() => {
   rmSync(vault, { recursive: true, force: true });
 });
 
+it('publishes the healthy part of a first or forced rebuild and allows repairing a broken PDF', async () => {
+  const { rebuildIndex } = await import('../src/indexing/rebuild.js');
+  const { getIndexFailures, getNotesNeedingRepair } = await import('../src/storage/db.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const previous = process.env.OBSIDIAN_PDF_REMOTE;
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  const dimension = vi.spyOn(model, 'getEmbeddingDim').mockResolvedValue(4);
+  const good = path.join(vault, 'Healthy.md'),
+    bad = path.join(vault, 'Damaged.pdf');
+  writeFileSync(good, 'Healthy teahouse note contains an important phrase.');
+  writeFileSync(bad, 'broken');
+  try {
+    await storage.withTestIndexRun(async (run) => {
+      for (const reason of ['content-policy', 'force'] as const) {
+        const result = await rebuildIndex(
+          { ...run, chunkPolicy: { chunkTokens: 512, contextLength: 512 } },
+          512,
+          { reason },
+        );
+        assert.equal(result.indexed, 1);
+        assert.equal(result.errors[0]?.path, 'Damaged.pdf');
+        assert.deepEqual(getNotesNeedingRepair(), ['Damaged.pdf']);
+        assert.deepEqual(
+          getIndexFailures().map((e) => e.path),
+          ['Damaged.pdf'],
+        );
+        assert.equal((await search('teahouse', { mode: 'fulltext' }))[0]?.path, 'Healthy.md');
+      }
+      writeFileSync(bad, makePdf('The repaired, searchable document.'));
+      assert.equal(await indexFile(run, bad, 512, true), 'indexed');
+      assert.deepEqual(getNotesNeedingRepair(), []);
+    });
+  } finally {
+    dimension.mockRestore();
+    rmSync(good);
+    rmSync(bad);
+    vi.stubEnv('OBSIDIAN_PDF_REMOTE', previous);
+  }
+});
+
 it('indexes a CRLF Markdown projection and reads the current unprojected body', async () => {
   const name = 'café.md'.normalize('NFD');
   const body =

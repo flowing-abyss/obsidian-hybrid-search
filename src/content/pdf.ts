@@ -156,17 +156,26 @@ export async function extractPdf(
   }
 }
 
+// Only extraction failures may be isolated during a staged rebuild. Filters,
+// embedding providers, storage and cancellation must still abort publication.
+export class PdfExtractionError extends Error {}
+
 export async function pdfDocument(
   data: Uint8Array,
   name: string,
   signal: AbortSignal,
   project?: (text: string) => Promise<ContentProjection>,
 ): Promise<ExtractedDocument> {
-  const { title, pages } = await extractPdf(data, signal);
+  const { title, pages } = await extractPdf(data, signal).catch((cause: unknown) => {
+    signal.throwIfAborted();
+    throw new PdfExtractionError(cause instanceof Error ? cause.message : 'Cannot read PDF.', {
+      cause,
+    });
+  });
   if (pages.some((p) => p.unavailable)) {
     const message =
       'Local OCR unavailable. Check the OHS installation. Retry with ohs reindex --errors.';
-    if (!pages.some((p) => p.text)) throw new Error(message);
+    if (!pages.some((p) => p.text)) throw new PdfExtractionError(message);
     process.stderr.write('[PDF] Partial coverage. ' + message + '\n');
   }
   const spans: PdfSpan[] = [];
@@ -191,7 +200,7 @@ export async function pdfDocument(
   }
   const text = strings.join('\n');
   if (!text.trim() && spans.some((p) => p.unreadable))
-    throw new Error(
+    throw new PdfExtractionError(
       'Tesseract found no readable text. Check the scan and retry with ohs reindex --errors.',
     );
   return {

@@ -240,7 +240,7 @@ async function reindexFailedNotes(): Promise<void> {
   // A note can index cleanly and still hold a rejected chunk, so the two lists differ.
   for (const relPath of remaining) {
     if (!failures.some((failure) => failure.path === relPath)) {
-      process.stderr.write(`  ${relPath}: still rejected by the embedding provider\n`);
+      process.stderr.write(`  ${relPath}: still has unreadable pages or rejected embeddings\n`);
     }
   }
 }

@@ -12,7 +12,7 @@ import {
 } from '../content/document.js';
 import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
 import { parseWikilinks } from '../content/note-extractor.js';
-import { isPdf, pdfDocument, pdfLimit, pdfVersion } from '../content/pdf.js';
+import { isPdf, pdfDocument, PdfExtractionError, pdfLimit, pdfVersion } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
 import { activeModelName, useRemoteEmbeddings } from '../inference/embedder.js';
@@ -284,7 +284,7 @@ class SourcePreparationError extends Error {
 async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const pdf = isPdf(fullPath);
-    if (pdf && stat.size > pdfLimit) throw new Error('PDF exceeds 192 MiB');
+    if (pdf && stat.size > pdfLimit) throw new PdfExtractionError('PDF exceeds 192 MiB');
     const raw = pdf
       ? await createNoteSourceReader(config.vaultPath).binary(
           toPhysicalRelativePath(fullPath),
@@ -898,6 +898,10 @@ export async function indexVaultSync(
     process.stderr.write(`  ${e.path}: ${e.error}\n`);
   }
   if (options.requireClean === true && result.errors.length > 0) {
+    if (result.errors.every(({ path: file }) => isPdf(file)))
+      throw new Error(
+        'PDF coverage is partial. Other files remain searchable. Check ohs status and retry with ohs reindex --errors.',
+      );
     throw new Error(
       `Full-vault reindex failed with ${result.errors.length} error${
         result.errors.length > 1 ? 's' : ''
@@ -937,7 +941,7 @@ function fileFingerprint(fullPath: string, run: IndexRunContext): string {
   return sourceFingerprint(run, stat, fullPath);
 }
 
-function sourceFingerprint(
+export function sourceFingerprint(
   run: IndexRunContext,
   stat: Pick<Stats, 'mtimeMs' | 'ctimeMs' | 'size'> | undefined,
   fullPath: string,
