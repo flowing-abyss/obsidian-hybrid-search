@@ -86,9 +86,9 @@ assert.equal(getDbVersion(), index.generation);
 const sql = watchSearchSql(db);
 let logits: number[] = [];
 const score = reranker.scoreAll.bind(reranker);
-reranker.scoreAll = async (text, candidates) => {
-  const scores = await score(text, candidates);
-  if (scores.length === candidates.length) logits = scores;
+reranker.scoreAll = async (...args) => {
+  const scores = await score(...args);
+  if (scores.length === args[1].length) logits = scores;
   return scores;
 };
 function checkRows(rows: SearchResult[]) {

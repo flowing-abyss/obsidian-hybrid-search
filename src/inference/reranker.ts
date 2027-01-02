@@ -62,14 +62,9 @@ export class CrossEncoderReranker {
     const outputs: Array<Array<{ label: string; score: number }> | undefined> = [];
     for (let i = 0; i < inputs.length; i += BATCH_SIZE) {
       const batch = inputs.slice(i, i + BATCH_SIZE);
-      // Our model adapter returns one label/score array per input.
-      // LABEL_1 carries the raw relevance logit for both model paths.
-      // Do not cast to a concrete type — noUncheckedIndexedAccess must stay active
-      const batchOutputs = (await (
-        this.pipeline as (i: unknown[], o?: unknown) => Promise<unknown>
-      )(batch, {
-        truncation: true,
-      })) as Array<Array<{ label: string; score: number }> | undefined>;
+      const batchOutputs = await this.pipeline!(batch, required);
+      if (required && batchOutputs.length !== batch.length)
+        throw new Error('Invalid reranker batch size');
       outputs.push(...batchOutputs);
     }
 
