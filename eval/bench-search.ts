@@ -12,6 +12,7 @@ import { SearchTimingCollector, withSearchProfiling } from '../src/search/search
 import { search, type SearchResult } from '../src/search/searcher.js';
 import { closeDb, getDbVersion, openDb } from '../src/storage/db.js';
 import { bumpIndexVersion } from '../src/storage/index-state.js';
+import { checkCli } from './bench/cli.js';
 import { scoreQuery, summarize, type BenchQuery } from './bench/metrics.js';
 import {
   E5,
@@ -25,6 +26,7 @@ import {
   sha,
   timing,
 } from './bench/runtime.js';
+import { watchSearchSql } from './bench/sql.js';
 
 const [split, mode, language, revision] = process.argv.slice(2);
 assert(split && ['quick', 'work', 'xquad', 'load'].includes(split));
@@ -71,8 +73,7 @@ const opened = performance.now();
 const db = openDb();
 const openMs = performance.now() - opened;
 assert.equal(getDbVersion(), index.generation);
-let vectorRows = 0;
-let sqlError: unknown;
+const sql = watchSearchSql(db);
 let logits: number[] = [];
 const score = reranker.scoreAll.bind(reranker);
 reranker.scoreAll = async (text, candidates) => {
@@ -80,23 +81,6 @@ reranker.scoreAll = async (text, candidates) => {
   if (scores.length === candidates.length) logits = scores;
   return scores;
 };
-interface Statement {
-  source: string;
-  all: (...params: unknown[]) => unknown[];
-}
-const proto = Object.getPrototypeOf(db.prepare('SELECT 1')) as Statement;
-const select = proto.all;
-proto.all = function (...params) {
-  try {
-    const rows = select.apply(this, params);
-    if (this.source.includes('embedding MATCH')) vectorRows += rows.length;
-    return rows;
-  } catch (error) {
-    sqlError = error;
-    throw error;
-  }
-};
-
 function checkRows(rows: SearchResult[]) {
   assert(Array.isArray(rows) && rows.length <= 10);
   assert.equal(new Set(rows.map((r) => r.path)).size, rows.length);
@@ -112,14 +96,14 @@ function checkRows(rows: SearchResult[]) {
 
 async function timed(q: BenchQuery, repeat = false) {
   if (!repeat) bumpIndexVersion();
-  vectorRows = 0;
+  sql.reset();
   logits = [];
-  sqlError = undefined;
   const profiler = new SearchTimingCollector();
   const start = performance.now();
   const hits = await withSearchProfiling(profiler, () => search(q.text, options));
   const ms = performance.now() - start;
-  if (sqlError) throw new Error('SQL search failed for ' + q.id, { cause: sqlError });
+  sql.check(q.id);
+  const { vectorRows } = sql;
   const stages = profiler.summary().map((s) => s.stage);
   if (repeat) assert.equal(stages.length, 0, 'Expected a result cache hit');
   else {
@@ -173,27 +157,21 @@ function cli(q: BenchQuery, expected: SearchResult[]) {
     { encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 },
   );
   const ms = performance.now() - start;
-  if (p.error) throw p.error;
-  assert.equal(p.status, 0, p.stderr);
-  assert(!/failed|error:/i.test(p.stderr), p.stderr);
-  const rows = JSON.parse(p.stdout) as SearchResult[];
-  checkRows(rows);
-  const fields = ({ path, snippet, previewAnchors, primaryAnchorIndex }: SearchResult) => ({
-    path,
-    snippet,
-    previewAnchors,
-    primaryAnchorIndex,
-  });
-  assert.deepEqual(
-    rows.map(fields),
-    (JSON.parse(JSON.stringify(expected)) as SearchResult[]).map(fields),
+  const { rows, peakRssKiB, cacheWarning } = checkCli(
+    p,
+    expected,
+    process.argv.includes('--offline'),
   );
-  const peakRssKiB = Number(/peakRssKiB=(\d+)/.exec(p.stderr)?.[1]);
-  assert(peakRssKiB > 0);
-  return { id: q.id, lang: q.lang, ms, peakRssKiB, returned: rows.length };
+  checkRows(rows);
+  return { id: q.id, lang: q.lang, ms, peakRssKiB, returned: rows.length, cacheWarning };
 }
 async function load() {
   assert.equal(mode, 'hybrid');
+  assert.equal(
+    await modelDigest(E5, 'quantized'),
+    index.modelHash,
+    'E5 cache differs from the indexed model',
+  );
   // Round-robin across languages so the first hundred are not all Russian.
   const groups = Array.from(new Set(queries.map((q) => q.lang)), (lang) =>
     queries.filter((q) => q.lang === lang),

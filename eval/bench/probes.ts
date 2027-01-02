@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import type { SearchOptions, SearchResult } from '../../src/search/searcher.js';
 
+import { cliDiagnostics } from './cli.js';
 import { benchEnv, E5, rssPreload, timing } from './runtime.js';
 
 interface Target {
@@ -337,8 +338,9 @@ function child(vault: string, args: string[], cli = false) {
   const wallMs = performance.now() - t;
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr);
-  if (cli) assert(!/failed|error:/i.test(result.stderr), result.stderr);
-  const peakRssKiB = Number(/peakRssKiB=(\d+)/.exec(result.stderr)?.[1]);
+  const peakRssKiB = cli
+    ? cliDiagnostics(result.stderr).peakRssKiB
+    : Number(/peakRssKiB=(\d+)/.exec(result.stderr)?.[1]);
   assert.ok(peakRssKiB > 0);
   return { wallMs, peakRssKiB, output: JSON.parse(result.stdout) as unknown };
 }

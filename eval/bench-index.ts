@@ -142,7 +142,9 @@ async function run() {
     action === 'ensure' && existsSync(record) && existsSync(dbPath)
       ? readJson<{ key: string; generation: number; digest: string }>(record)
       : undefined;
-  const cachedWeights = previous && (await weights());
+  const offline = process.argv.includes('--offline');
+  const cachedWeights = previous || offline ? await weights() : null;
+  if (offline) assert(cachedWeights, 'Incomplete offline E5 cache');
   const db = openDb();
   try {
     const reused = !!(
@@ -166,7 +168,7 @@ async function run() {
     const peakRssKiB = process.resourceUsage().maxRSS;
     const state = snapshot(files);
     if (reused) assert.equal(state.digest, previous.digest, 'Index content changed');
-    const modelHash = cachedWeights || (await weights());
+    const modelHash = reused ? cachedWeights : await weights();
     assert(modelHash, 'Incomplete E5 cache');
     const generation = getDbVersion();
     const key = indexFingerprint(manifest, modelHash, indexer);
