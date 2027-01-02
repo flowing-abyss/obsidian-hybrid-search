@@ -40,6 +40,46 @@ afterAll(() => {
   rmSync(vault, { recursive: true, force: true });
 });
 
+it('publishes the healthy part of a first or forced rebuild and allows repairing a broken PDF', async () => {
+  const { rebuildIndex } = await import('../src/indexing/rebuild.js');
+  const { getIndexFailures, getNotesNeedingRepair } = await import('../src/storage/db.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const previous = process.env.OBSIDIAN_PDF_REMOTE;
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  const dimension = vi.spyOn(model, 'getEmbeddingDim').mockResolvedValue(4);
+  const good = path.join(vault, 'Healthy.md'),
+    bad = path.join(vault, 'Damaged.pdf');
+  writeFileSync(good, 'Healthy teahouse note contains an important phrase.');
+  writeFileSync(bad, 'broken');
+  try {
+    await storage.withTestIndexRun(async (run) => {
+      for (const reason of ['content-policy', 'force'] as const) {
+        const result = await rebuildIndex(
+          { ...run, chunkPolicy: { chunkTokens: 512, contextLength: 512 } },
+          512,
+          { reason },
+        );
+        assert.equal(result.indexed, 1);
+        assert.equal(result.errors[0]?.path, 'Damaged.pdf');
+        assert.deepEqual(getNotesNeedingRepair(), ['Damaged.pdf']);
+        assert.deepEqual(
+          getIndexFailures().map((e) => e.path),
+          ['Damaged.pdf'],
+        );
+        assert.equal((await search('teahouse', { mode: 'fulltext' }))[0]?.path, 'Healthy.md');
+      }
+      writeFileSync(bad, makePdf('The repaired, searchable document.'));
+      assert.equal(await indexFile(run, bad, 512, true), 'indexed');
+      assert.deepEqual(getNotesNeedingRepair(), []);
+    });
+  } finally {
+    dimension.mockRestore();
+    rmSync(good);
+    rmSync(bad);
+    vi.stubEnv('OBSIDIAN_PDF_REMOTE', previous);
+  }
+});
+
 it('indexes a CRLF Markdown projection and reads the current unprojected body', async () => {
   const name = 'café.md'.normalize('NFD');
   const body =
@@ -69,6 +109,7 @@ it('indexes a CRLF Markdown projection and reads the current unprojected body', 
   assert.equal(result.path, name);
   assert.deepEqual(result.aliases, ['Сатурн']);
   assert.equal(result.previewAnchors?.[0]?.charEnd, body.length);
+  assert.equal(result.previewAnchors?.[0]?.matchStart, body.indexOf('планеты'));
   assert.match(result.snippet, /планеты/);
   assert.ok(!JSON.stringify(result).includes('скрыто'));
   assert.deepEqual(await search('скрыто', { mode: 'fulltext' }), []);
@@ -589,6 +630,174 @@ it.each([false, true])(
   },
 );
 
+it('keeps a short semantic passage instead of expanding to the unrelated note opening', async () => {
+  const first = 'Unrelated opening. '.repeat(24) + '\r\n\r\n';
+  const last = '## Compass\r\n\r\nMagnetic rocks point north even in dense fog.';
+  storage.upsertSearchNote({
+    path: 'fog.md',
+    title: 'Fog',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content: first + last,
+    chunks: [
+      {
+        text: last,
+        embedding: new Float32Array([1, 0, 0, 0]),
+        headingPath: '## Compass',
+        charStart: first.length,
+        charEnd: first.length + last.length,
+      },
+    ],
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  try {
+    const [row] = await search('finding my way', { mode: 'semantic', anchors: true });
+    assert.ok(row);
+    const anchor = row.previewAnchors?.[0];
+    assert.equal(anchor?.matchText, 'Magnetic rocks point north even in dense fog.');
+    assert.equal(anchor.matchStart, first.length + '## Compass\r\n\r\n'.length);
+    assert.ok(row.snippet.includes(anchor.matchText));
+    assert.ok(!row.snippet.includes('Unrelated'));
+    const [within] = await search('finding my way', { mode: 'semantic', within: 'fog.md' });
+    assert.equal(within?.line, 5);
+  } finally {
+    query.mockRestore();
+  }
+});
+
+it('uses a literal hit inside a winning semantic chunk without changing its extent or rank', async () => {
+  const prefix = '## Report\n\n' + 'Prologue. '.repeat(40) + '\n\n';
+  const passage = 'The vessel went ashore near an abandoned lighthouse.';
+  const content = prefix + passage;
+  storage.upsertSearchNote({
+    path: 'launch.md',
+    title: 'Launch',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [
+      {
+        text: content,
+        embedding: new Float32Array([1, 0, 0, 0]),
+        headingPath: '## Report',
+        charStart: 0,
+        charEnd: content.length,
+      },
+    ],
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  try {
+    const [plain] = await search('lighthouse', { mode: 'hybrid' });
+    const [hit] = await search('lighthouse', { mode: 'hybrid', anchors: true });
+    assert.equal(hit?.score, plain?.score);
+    assert.equal(hit?.previewAnchors?.length, 1);
+    const anchor = hit.previewAnchors[0]!;
+    assert.equal(anchor.kind, 'semantic');
+    assert.equal(anchor.charStart, 0);
+    assert.equal(anchor.charEnd, content.length);
+    assert.equal(anchor.matchStart, content.indexOf('lighthouse'));
+    assert.equal(anchor.matchText, passage);
+    assert.ok(hit.snippet.includes(passage));
+    assert.ok(!hit.snippet.includes('Prologue'));
+  } finally {
+    query.mockRestore();
+  }
+});
+
+it('centers a long Markdown excerpt and anchor on the actual token in both search scopes', async () => {
+  const prefix = 'Routine observations '.repeat(30);
+  const content = prefix + 'tigershark near the reef. ' + 'Logbook. '.repeat(60);
+  storage.upsertSearchNote({
+    path: 'ocean.md',
+    title: 'Ocean',
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content,
+    chunks: [{ text: content, embedding: null, charStart: 0, charEnd: content.length }],
+  });
+  for (const within of [undefined, 'ocean.md']) {
+    const [hit] = await search('tigershark', {
+      within,
+      anchors: true,
+      mode: 'fulltext',
+      snippetLength: 100,
+    });
+    const anchor = hit?.previewAnchors?.[0];
+    assert.equal(anchor?.matchStart, prefix.length);
+    assert.ok(anchor.matchText.includes('tigershark'));
+    assert.ok(hit);
+    assert.ok(hit.snippet.includes('tigershark'));
+    assert.ok(hit.snippet.length <= 100);
+  }
+});
+
+it('retains the explanatory paragraph under a short heading without the next section', async () => {
+  const heading = '## Graph';
+  const body = 'A **graph** shows connections. See also [[Graph view]].';
+  const section = heading + '\r\n\r\n' + body;
+  const content = section + '\r\n\r\n## Hotkey\r\nKeyboard shortcuts.';
+  storage.upsertSearchNote({
+    path: 'glossary.md',
+    title: 'Glossary',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [
+      {
+        text: section,
+        headingPath: heading,
+        embedding: null,
+        charStart: 0,
+        charEnd: section.length,
+      },
+    ],
+  });
+  const [hit] = await search('graph view', { mode: 'fulltext', anchors: true });
+  assert.ok(hit?.snippet.includes(body));
+  assert.equal(hit?.snippet.split('## Graph').length, 2);
+  assert.ok(!hit?.snippet.includes('Hotkey'));
+  const anchor = hit?.previewAnchors?.[0];
+  assert.ok(anchor?.matchText.includes('shows connections'));
+  assert.equal(anchor?.matchStart, content.indexOf(body));
+});
+
+it('keeps nearby text from the same projection after a short matching line', async () => {
+  const content = 'Visible planetary text.\n%%hiddenneedle%%';
+  storage.upsertSearchNote({
+    path: 'planet.md',
+    title: 'Planet',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [{ text: content, embedding: null, charStart: 0, charEnd: content.length }],
+  });
+  const [hit] = await search('planetary', { mode: 'fulltext', anchors: true });
+  assert.equal(hit?.snippet, content);
+  assert.equal(hit?.previewAnchors?.[0]?.matchText, 'Visible planetary text.');
+});
+
+it('keeps bounded anchored text valid when a limit falls inside an emoji', async () => {
+  const content = 'needle ' + 'x'.repeat(72) + '🌷' + ' ending';
+  storage.upsertSearchNote({
+    path: 'garden.md',
+    title: 'Garden',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [{ text: content, embedding: null, charStart: 0, charEnd: content.length }],
+  });
+  const [hit] = await search('needle', { mode: 'fulltext', anchors: true, snippetLength: 80 });
+  const before = content.slice(0, 79);
+  assert.equal(hit?.snippet, before);
+  assert.equal(hit?.previewAnchors?.[0]?.matchText, before);
+});
+
 it('releases large source projections after rendering without rereading them for short previews', async () => {
   const { AsyncLocalStorage } = await import('node:async_hooks');
   const fs = (await import('node:fs')).default;
@@ -626,7 +835,7 @@ it('releases large source projections after rendering without rereading them for
     });
     assert.equal(rows.length, 2);
     for (const row of rows) {
-      assert.equal(row.snippet, opening.slice(0, 400));
+      assert.equal(row.snippet, last);
       assert.equal(row.previewAnchors?.[0]?.charStart, text.length - last.length);
     }
     assert.equal(reads.mock.calls.filter(([file]) => String(file).endsWith('.md')).length, 2);
@@ -643,3 +852,480 @@ it('releases large source projections after rendering without rereading them for
     query.mockRestore();
   }
 });
+
+it('indexes a real PDF, resolves a short lexical page, reuses unchanged vectors and revokes stale pages', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { scanVault } = await import('../src/indexing/indexer.js');
+  const name = 'Кафе́ & one.PDF'.normalize('NFD');
+  const file = path.join(vault, name);
+  const pages = ['First prologue about rivers and bridges.', 'Quasar', 'Last quasar candidate.'];
+  writeFileSync(file, makePdf(...pages));
+  assert.ok(scanVault().includes(file));
+  await storage.withTestIndexRun(async (run) => {
+    const blocked = await indexFile(run, file, 512);
+    assert.ok(typeof blocked === 'object' && blocked.error.includes('OBSIDIAN_PDF_REMOTE'));
+    vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+    const [result] = await search('quasar', { mode: 'fulltext', anchors: true });
+    assert.equal(result?.page, 2);
+    assert.deepEqual(result?.pages, [3]);
+    assert.match(result.snippet, /Quasar/);
+    assert.ok(!JSON.stringify(result).includes('prologue'));
+    assert.equal((await search('quasar', { mode: 'fulltext', snippetLength: 0 }))[0]?.page, 2);
+    writeFileSync(file, makePdf('Inserted before the original document.', ...pages));
+    assert.equal((await search('quasar', { mode: 'fulltext', anchors: true }))[0]?.page, undefined);
+    embed.mockClear();
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(embed.mock.calls.flatMap((call) => call[0]).length, 1);
+    assert.equal((await search('quasar', { mode: 'fulltext' }))[0]?.page, 3);
+    writeFileSync(file, 'not a PDF');
+    assert.equal(typeof (await indexFile(run, file, 512)), 'object');
+    assert.equal((await search('quasar', { mode: 'fulltext' }))[0]?.page, undefined);
+  });
+  rmSync(file);
+});
+
+it('preserves direct links, authentic page reads and the top Markdown hit for a legacy request', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { readDocuments } = await import('../src/search/searcher.js');
+  const pdf = 'Study.pdf';
+  const note = 'Nearby.md';
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(path.join(vault, pdf), makePdf('Clouds', 'Evidence evidence evidence'));
+  writeFileSync(
+    path.join(vault, note),
+    'See [[Study.pdf#page=2]] or [paper](Study.pdf#page=2). Our own evidence for this dispute.',
+  );
+  await storage.withTestIndexRun(async (run) => {
+    for (const name of [pdf, note])
+      assert.equal(await indexFile(run, path.join(vault, name), 512), 'indexed');
+  });
+  const [page] = await readDocuments([pdf], { page: 2, snippetLength: 8 });
+  assert.ok(page?.found);
+  assert.equal(page.content, 'Evidence');
+  assert.deepEqual(page.backlinks, [note]);
+  assert.deepEqual(page.markdownBacklinks, [note]);
+  await assert.rejects(readDocuments([pdf], { page: 3 }), /page 3/);
+  const hits = await search('evidence', { mode: 'fulltext', limit: 1 });
+  assert.equal(hits[0]?.path, pdf);
+  assert.equal(
+    (await search('evidence', { mode: 'fulltext', limit: 1, pdf: false }))[0]?.path,
+    note,
+  );
+  assert.equal((await search('evidence', { mode: 'fulltext', limit: 1 }))[0]?.page, 2);
+});
+
+it('cancels extraction, rejects a bad page, and can retry the same file', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { extractPdf } = await import('../src/content/pdf.js');
+  const data = makePdf('Page one', 'Page two');
+  const request = new AbortController();
+  const running = extractPdf(data, request.signal);
+  request.abort();
+  await assert.rejects(running, /aborted/i);
+  const { signal } = new AbortController();
+  await assert.rejects(extractPdf(data, signal, 3), /outside/);
+  assert.equal((await extractPdf(data, signal, 2)).pages[0]?.text, 'Page two');
+});
+
+it('refreshes all vectors on a forced PDF index even with the same model name', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'force.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(
+    file,
+    makePdf('First passage with more than a few words.', 'Remarkable second passage.'),
+  );
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    embed.mockClear();
+    assert.equal(await indexFile(run, file, 512, true), 'indexed');
+    assert.equal(embed.mock.calls.flatMap((call) => call[0]).length, 2);
+  });
+  rmSync(file);
+});
+
+it('separates missing OCR, sparse mixed content and a blank page without external programs', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { pdfDocument } = await import('../src/content/pdf.js');
+  const { signal } = new AbortController();
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = '';
+    await assert.rejects(pdfDocument(makePdf(null), 'Scan', signal), /Tesseract/);
+    const mixed = await pdfDocument(makePdf('A readable page', null, ''), 'Mixed', signal);
+    assert.equal(mixed.text.trim(), 'A readable page');
+    assert.deepEqual(
+      mixed.pdf?.map((p) => !!p.unreadable),
+      [false, true, false],
+    );
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+  }
+});
+
+it('opens a binary once for several verified pages and invalidates on replacement', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { extractPdf } = await import('../src/content/pdf.js');
+  const load = vi.fn(() => Promise.resolve(makePdf('One', 'Two')));
+  const { signal } = new AbortController();
+  for (const [key, n, expected] of [
+    ['one', 1, 'One'],
+    ['one', 2, 'Two'],
+    ['changed', 1, 'One'],
+  ] as const) {
+    const res = await extractPdf({ key, load }, signal, n, false);
+    assert.equal(res.pages[0]?.text, expected);
+    assert.equal(res.pages.length, 1);
+  }
+  assert.equal(load.mock.calls.length, 2);
+});
+
+it('checks page-only requests without decoding the page and invalidates after replacement', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { withSearchProfiling, SearchTimingCollector } =
+    await import('../src/search/search-profile.js');
+  const file = path.join(vault, 'lookup.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('An introductory page', 'An obsolete passage called solstice.'));
+  await storage.withTestIndexRun(async (run) =>
+    assert.equal(await indexFile(run, file, 512), 'indexed'),
+  );
+  const collector = new SearchTimingCollector();
+  const lookup = () => search('solstice', { mode: 'fulltext', snippetLength: 0 });
+  const [found] = await withSearchProfiling(collector, lookup);
+  assert.equal(found?.page, 2);
+  assert.equal(found.snippet, '');
+  assert.equal(
+    collector.summary().find((s) => s.stage === 'pdfPage'),
+    undefined,
+  );
+  assert.match((await search('solstice', { mode: 'fulltext' }))[0]!.snippet, /solstice/);
+  writeFileSync(file, makePdf('Replacement'));
+  assert.equal((await lookup())[0]?.page, undefined);
+  rmSync(file);
+});
+
+it('resolves old Markdown references on first PDF discovery and preserves late snippet matches', async () => {
+  const { populateMissingLinks, populateMissingMarkdownReferences } =
+    await import('../src/indexing/indexer.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const name = 'Café.pdf';
+  const file = path.join(vault, name);
+  const target = file.normalize('NFD');
+  const note = path.join(vault, 'Old.md');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(note, 'See [the article](Café.pdf#page=1).');
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, note, 512), 'indexed');
+    await populateMissingLinks(run);
+    await populateMissingMarkdownReferences(run);
+    for (let i = 0; i < 2; i++) {
+      writeFileSync(file, makePdf('introduction '.repeat(38) + 'solstice'));
+      assert.equal(await indexFile(run, target, 512), 'indexed');
+      await populateMissingLinks(run);
+      const [hit] = await search('solstice', { mode: 'fulltext', snippetLength: 12 });
+      assert.deepEqual(hit?.markdownBacklinks, ['Old.md']);
+      assert.match(hit.snippet, /solstice/);
+      assert.equal(hit?.page, 1);
+      rmSync(file);
+      await indexFile(run, target, 512);
+      assert.deepEqual(await search('solstice', { mode: 'fulltext' }), []);
+    }
+  });
+  rmSync(note);
+});
+
+it('keeps the page with a verbatim match and the separate semantic page as an alternative', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'Fieldwork.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(
+    file,
+    makePdf(
+      'An unrelated opening about rainfall, clouds and storms.',
+      'The eastern fjord displaced our mooring.',
+    ),
+  );
+  await storage.withTestIndexRun(async (run) =>
+    assert.equal(await indexFile(run, file, 512), 'indexed'),
+  );
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  try {
+    const input = 'eastern fjord displaced';
+    assert.equal((await search(input, { mode: 'semantic' }))[0]?.page, 1);
+    const [hit] = await search(input, { mode: 'hybrid' });
+    assert.equal(hit?.page, 2);
+    assert.deepEqual(hit?.pages, [1]);
+    assert.match(hit.snippet, /eastern fjord displaced/);
+    const [semantic] = await search('mooring displaced eastern', { mode: 'hybrid' });
+    assert.equal(semantic?.page, 1);
+    assert.deepEqual(semantic?.pages, [2]);
+    assert.match(semantic.snippet, /unrelated opening/);
+  } finally {
+    query.mockRestore();
+    rmSync(file);
+  }
+});
+
+it('does not preview an obsolete PDF excerpt in the link graph', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'Missing.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('Obsolete source excerpt. '.repeat(8)));
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+  });
+  rmSync(file);
+  const [source] = await search('Missing.pdf', { related: true, snippetLength: 12 });
+  assert.equal(source?.snippet, '');
+});
+
+it('withdraws a PDF page and excerpt if its file changes while reranking', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { reranker } = await import('../src/inference/reranker.js');
+  const file = path.join(vault, 'Obsolete.pdf');
+  const other = path.join(vault, 'Another.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('Old solstice passage.', 'solstice timetable'));
+  writeFileSync(other, makePdf('Another solstice passage.'));
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(await indexFile(run, other, 512), 'indexed');
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  const score = vi.spyOn(reranker, 'scoreAll').mockImplementationOnce(() => {
+    writeFileSync(file, makePdf('Updated schedule.'));
+    return Promise.resolve([1, 0]);
+  });
+  try {
+    const results = await search('solstice', { rerank: true, anchors: true });
+    assert.equal(score.mock.calls.length, 1);
+    const stale = results.find((r) => r.path === 'Obsolete.pdf');
+    assert.equal(stale?.snippet, '');
+    assert.equal(stale.page, undefined);
+    assert.equal(stale.pages, undefined);
+    assert.equal(results.find((r) => r.path === 'Another.pdf')?.page, 1);
+  } finally {
+    score.mockRestore();
+    query.mockRestore();
+    rmSync(file);
+    rmSync(other);
+  }
+});
+
+it('resolves literal PDF basenames and keeps explicit directories', async () => {
+  const { resolveNotePath } = await import('../src/storage/db.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const dir = path.join(vault, 'Library');
+  mkdirSync(dir);
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  await storage.withTestIndexRun(async (run) => {
+    for (const name of ['A_B.pdf', 'A1B.pdf', '10%.pdf', '100.pdf']) {
+      const file = path.join(dir, name);
+      writeFileSync(file, makePdf('Source text'));
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+    }
+  });
+  assert.equal(resolveNotePath('wrong/A1B.pdf'), undefined);
+  assert.equal(resolveNotePath('A%.pdf'), undefined);
+  for (const name of ['A_B.pdf', '10%.pdf'])
+    assert.deepEqual(resolveNotePath(name), { type: 'resolved', path: 'Library/' + name });
+  rmSync(dir, { recursive: true });
+});
+
+it('clears the failed edition when the previously indexed PDF is restored', async () => {
+  const { getIndexFailures } = await import('../src/storage/db.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'Restore.pdf');
+  const original = makePdf('The original page contents.');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  await storage.withTestIndexRun(async (run) => {
+    writeFileSync(file, original);
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    writeFileSync(file, 'Not a PDF');
+    assert.equal(typeof (await indexFile(run, file, 512)), 'object');
+    assert.equal(getIndexFailures()[0]?.path, 'Restore.pdf');
+    writeFileSync(file, original);
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+    assert.deepEqual(getIndexFailures(), []);
+    assert.equal(embed.mock.calls.length, 1);
+  });
+  rmSync(file);
+});
+
+it.runIf(process.platform !== 'win32')(
+  'keeps readable pages when Tesseract exits before reading stdin',
+  async () => {
+    const { makePdf } = await import('./helpers/pdf.js');
+    const { pdfDocument } = await import('../src/content/pdf.js');
+    const bin = mkdtempSync(path.join(tmpdir(), 'ohs-ocr-'));
+    const original = process.env.PATH;
+    try {
+      writeFileSync(
+        path.join(bin, 'tesseract'),
+        "#!/bin/sh\necho 'Error opening data file eng.traineddata' >&2\nexit 1\n",
+        { mode: 0o755 },
+      );
+      process.env.PATH = bin;
+      const mixed = await pdfDocument(
+        makePdf('Readable', null),
+        'Mixed',
+        new AbortController().signal,
+      );
+      assert.equal(mixed.text.trim(), 'Readable');
+      assert.equal(mixed.pdf?.[1]?.unreadable, true);
+    } finally {
+      if (original === undefined) delete process.env.PATH;
+      else process.env.PATH = original;
+      rmSync(bin, { recursive: true, force: true });
+    }
+  },
+);
+
+it('distinguishes an unreadable scan from a white page on an explicit read', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { readDocuments } = await import('../src/search/searcher.js');
+  const file = path.join(vault, 'Partial.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('A readable page', null, ''));
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = '';
+    await storage.withTestIndexRun(async (run) => {
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+    });
+    await assert.rejects(readDocuments(['Partial.pdf'], { page: 2 }), /OCR/);
+    const [blank] = await readDocuments(['Partial.pdf'], { page: 3 });
+    assert.ok(blank?.found);
+    assert.equal(blank.content, '');
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+    rmSync(file);
+  }
+});
+
+it('ranks distinct locations in one exact document and restricts format before top K', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  const within = 'Книги/étude.pdf';
+  mkdirSync(path.join(vault, 'Книги'), { recursive: true });
+  writeFileSync(
+    path.join(vault, within.normalize('NFD')),
+    makePdf('ice evidence north', 'cats and dogs', 'south evidence ice'),
+  );
+  writeFileSync(
+    path.join(vault, 'memo.md'),
+    '# First\nThe ice evidence was clear.\n\n# Second\n' +
+      'A separate passage about the evidence. '.repeat(16),
+  );
+  await storage.withTestIndexRun(async (run) => {
+    for (const file of [within, 'memo.md'])
+      assert.equal(await indexFile(run, path.join(vault, file.normalize('NFD')), 512), 'indexed');
+  });
+  const mode = 'fulltext';
+  for (const ext of ['md', 'pdf'] as const)
+    assert.ok((await search('evidence', { mode, ext, limit: 1 }))[0]?.path.endsWith('.' + ext));
+  const hits = await search('evidence', { mode, within });
+  assert.deepEqual(
+    hits.map((h) => h.page).sort((a, b) => a! - b!),
+    [1, 3],
+  );
+  assert.ok(
+    hits.every((h) => h.path === within.normalize('NFD') && h.snippet.includes('evidence')),
+  );
+  const notes = await search('evidence', { mode, within: 'memo.md' });
+  assert.ok(notes.length >= 2 && notes.every((h) => h.previewAnchors?.[0]));
+  for (const file of ['étude.pdf', '../' + within, '', '/memo.md'])
+    await assert.rejects(search('evidence', { mode, within: file }));
+});
+
+it('indexes a large scan below a selectable header with local WASM, without a PATH or CDN', async () => {
+  const { PDFDocument, PDFName, PDFString } = await import('pdf-lib');
+  const { PDFiumLibrary } = await import('@hyzyla/pdfium');
+  const input = await PDFDocument.create();
+  const surface = input.addPage([480, 600]);
+  for (const [index, line] of [
+    'This is a scanned reference.',
+    'Reference QUARTZ 7319',
+    'The buyer must send notice.',
+    'Delivery within seven days.',
+  ].entries())
+    surface.drawText(line, { size: 23, x: 33, y: 495 - 60 * index });
+  const lib = await PDFiumLibrary.init();
+  const doc = await lib.loadDocument(await input.save());
+  const source = doc.getPage(0);
+  const { data, width, height } = await source.render({
+    scale: 2,
+    colorSpace: 'Gray',
+    renderFormFields: false,
+  });
+  const pdf = await PDFDocument.create();
+  const image = pdf.context.register(
+    pdf.context.flateStream(data, {
+      Type: 'XObject',
+      Subtype: 'Image',
+      ColorSpace: 'DeviceGray',
+      BitsPerComponent: 8,
+      Width: width,
+      Height: height,
+    }),
+  );
+  source.close();
+  doc.destroy();
+  lib.destroy();
+  const header = 'North Harbor Consolidated Annual Report for the period ending in December 2024';
+  for (let i = 0; i < 2; i++) {
+    const page = pdf.addPage([500, 680]);
+    if (i) page.drawText(header, { size: 10, x: 18, y: 650 });
+    page.node.setXObject(PDFName.of('Scan'), image);
+    page.node.addContentStream(
+      pdf.context.register(pdf.context.flateStream('q 480 0 0 600 10 5 cm /Scan Do Q')),
+    );
+  }
+  const page = pdf.addPage([500, 680]);
+  page.drawText('An ordinary digital page without the keyword.');
+  const memo = pdf.context.register(
+    pdf.context.obj({
+      Type: 'Annot',
+      Subtype: 'Text',
+      Rect: [30, 120, 45, 140],
+      Contents: PDFString.of('Reader note JUNIPER 3970'),
+    }),
+  );
+  page.node.addAnnot(memo);
+  const file = path.join(vault, 'Mixed.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  const { readDocuments } = await import('../src/search/searcher.js');
+  const { pdfCoverage } = await import('../src/storage/pdf-queries.js');
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = '';
+    writeFileSync(file, await pdf.save());
+    await storage.withTestIndexRun(async (run) => {
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+      const mode = 'fulltext',
+        within = 'Mixed.pdf';
+      const rows = await search('QUARTZ 7319', { mode, within });
+      assert.deepEqual(new Set(rows.map((r) => r.page)), new Set([1, 2]));
+      assert.match(rows.find((r) => r.page === 2)!.snippet, /QUARTZ 7319/);
+      const read = await readDocuments([within], { page: 2 });
+      assert.equal(JSON.stringify(read).split('North Harbor').length, 2);
+      assert.equal(JSON.stringify(pdfCoverage()).includes('"ocr_pages":2'), true);
+      const [hit] = await search('JUNIPER', { mode });
+      assert.equal(hit?.page, 3);
+      assert.equal(hit?.annotation, String(memo.objectNumber) + 'R');
+      assert.equal((await search('ordinary', { mode }))[0]?.annotation, undefined);
+      page.node.removeAnnot(memo);
+      writeFileSync(file, await pdf.save());
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+      assert.deepEqual(await search('JUNIPER', { mode }), []);
+    });
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+  }
+}, 30000);

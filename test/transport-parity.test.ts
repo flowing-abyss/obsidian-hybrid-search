@@ -134,6 +134,24 @@ it('CLI JSON, MCP and line IPC preserve the same filtered Unicode result contrac
   expect(cli.status, cli.stderr).toBe(0);
   expect(JSON.parse(cli.stdout)).toEqual(expected);
 
+  // The repeated word has low IDF. The explicit cutoff must survive all
+  // transports even when their default threshold is zero.
+  expect(expected[0]!.score).toBeLessThan(0.3);
+  const cutoff = spawnSync(
+    process.execPath,
+    [...args, 'search', 'alpha', '--mode', 'fulltext', '--threshold', '0.3', '--json'],
+    { cwd: root, env, encoding: 'utf8', timeout: 15000 },
+  );
+  expect(cutoff.status, cutoff.stderr).toBe(0);
+  expect(JSON.parse(cutoff.stdout)).toEqual([]);
+  await handleStdioLine(
+    JSON.stringify({ id: 'cutoff', query: 'alpha', options: { ...options, threshold: 0.3 } }),
+    search,
+    (output) => {
+      line = output;
+    },
+  );
+  expect(JSON.parse(line)).toEqual({ id: 'cutoff', results: [] });
   const client = new Client({ name: 'transport-parity', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -161,6 +179,13 @@ it('CLI JSON, MCP and line IPC preserve the same filtered Unicode result contrac
     const content = response.content as Array<{ type: string; text: string }>;
     const parsed = JSON.parse(content[0]!.text) as { results: SearchResult[] };
     expect(parsed.results).toEqual(expected);
+    const filtered = await client.callTool({
+      name: 'search',
+      arguments: { query: 'alpha', mode: 'fulltext', threshold: 0.3, pdf: true },
+    });
+    expect(filtered.isError).not.toBe(true);
+    const body = filtered.content as Array<{ text: string }>;
+    expect(JSON.parse(body[0]!.text)).toEqual({ results: [] });
   } finally {
     await client.close();
   }

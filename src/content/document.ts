@@ -12,7 +12,22 @@ interface DocumentSegment {
   region?: readonly [number, number, number, number];
 }
 
+export interface PdfMark {
+  start: number;
+  end: number;
+  id?: string;
+}
+export interface PdfSpan {
+  marks?: PdfMark[];
+  start: number;
+  end: number;
+  ocr: boolean;
+  unreadable?: boolean;
+  parts?: SourcePart[];
+}
+
 export interface ExtractedDocument {
+  pdf?: PdfSpan[];
   title: string;
   text: string;
   segments: DocumentSegment[];

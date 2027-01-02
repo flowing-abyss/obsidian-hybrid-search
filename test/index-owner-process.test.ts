@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -92,10 +92,10 @@ function env(): NodeJS.ProcessEnv {
     OBSIDIAN_DEBOUNCE_MS: '20',
   };
 }
-function launch(args: string[]) {
+function launch(args: string[], overrides: NodeJS.ProcessEnv = {}) {
   const child = spawn(process.execPath, args, {
     cwd: vault,
-    env: env(),
+    env: { ...env(), ...overrides },
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   });
   let stdout = '';
@@ -110,8 +110,8 @@ function launch(args: string[]) {
   children.push({ child, closed });
   return { child, closed, stdout: () => stdout, stderr: () => stderr };
 }
-async function runCli(args: string[]) {
-  const process = launch([cli, ...args]);
+async function runCli(args: string[], overrides?: NodeJS.ProcessEnv) {
+  const process = launch([cli, ...args], overrides);
   await process.closed;
   return { code: process.child.exitCode, stdout: process.stdout(), stderr: process.stderr() };
 }
@@ -307,6 +307,34 @@ it('five MCP servers and CLI readers share one indexing pass and remain idle aft
     ),
     0,
   );
+});
+
+it('serve resumes watching with the folders selected by a foreground reindex', async () => {
+  mkdirSync(path.join(vault, 'restored'));
+  writeFileSync(path.join(vault, 'restored', 'first.md'), 'Previously ignored note.');
+  writeFileSync(path.join(vault, 'private.md'), 'Newly excluded note.');
+  const paths = () =>
+    inspect((db) => db.prepare('SELECT path FROM notes ORDER BY path').pluck().all());
+  // A crashed owner can leave an expired token. The next fresh process
+  // must be allowed to apply its startup exclusions on this idle index.
+  assert.equal((await runCli(['reindex'], { OBSIDIAN_IGNORE_PATTERNS: '' })).code, 0);
+  inspect((db) =>
+    db.exec("UPDATE index_owner SET token='expired', mode='background', expires_at=1"),
+  );
+  const server = launch([cli, 'serve', '--stdio'], { OBSIDIAN_IGNORE_PATTERNS: 'restored/**' });
+  await waitUntil(() => server.stderr().includes('Indexing complete'));
+  assert.deepEqual(paths(), ['private.md']);
+
+  const indexed = await runCli(['reindex'], { OBSIDIAN_IGNORE_PATTERNS: 'private.md' });
+  assert.equal(indexed.code, 0, indexed.stderr);
+  assert.deepEqual(paths(), ['restored/first.md']);
+
+  // The old owner needs a heartbeat to notice preemption and a poll to reclaim the lease.
+  await waitUntil(() => (server.stderr().match(/Indexing complete/g)?.length ?? 0) >= 2, 15_000);
+  assert.deepEqual(paths(), ['restored/first.md']);
+  writeFileSync(path.join(vault, 'restored', 'second.md'), 'Added after ownership returned.');
+  await waitUntil(() => paths().includes('restored/second.md'));
+  assert.deepEqual(paths(), ['restored/first.md', 'restored/second.md']);
 });
 
 it('a foreground rebuild preempts a paused background computation and stale work cannot publish', async () => {

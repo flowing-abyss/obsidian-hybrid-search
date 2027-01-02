@@ -1,0 +1,27 @@
+book	id	kind	pages	original	query	translation
+geometry	bisector	figure	25:медианой высотой	ru	Почему на рис. 39а отрезок BF не обязательно совпадает с высотой?	Why needn't BF in figure 39a coincide with the altitude?
+geometry	right	term	38:гипотенуза катет	en	Hypotenuse and leg congruence test for right triangles
+geometry	tools	concept	41:циркуля треугольника	ru	Можно ли обойтись без угольника в задачах на построение?
+geometry	midline	multiple	64:средняя трапеции,193:средняя трапеции	ru	Где средняя линия трапеции выражается через основания?	Where is a trapezoid's midsegment expressed in terms of its bases?
+geometry	parallel	boundary	71:противоречий постулата,72:случайное противоречий	en	Why doesn't the absence of contradictions so far establish independence of the fifth postulate?	Почему отсутствие найденных противоречий ещё не доказывает независимость пятого постулата?
+geometry	pentagon	name	114:Гиппас пятиугольника	ru	Что Гиппас из Метапонта мог доказать про диагональ пятиугольника?
+geometry	thales	heading	138:188 Фалеса	ru	§ 188. Теорема Фалеса
+geometry	pi	number	182:1882 уравнения	en	Which property of π did Lindemann prove in 1882?	Какое свойство числа π доказал Линдеман в 1882 году?
+geometry	heron	typo	196:Герона Александрии	ru	формула Геррона для площади и математик из Александрии
+geometry	prism	figure	249:330 сечением	en	What plane cuts the prism to give the polygon in figure 330?
+geometry	cone	term	279:370 Коническая	ru	Как движется прямая, образующая коническую поверхность в § 370?
+geometry	sector	quote	298:сектора треть	ru	«площади его сферического сегмента на треть радиуса»
+geometry	tomb	concept	301:Архимед гробнице	en	What drawing did Archimedes want on his tomb?	Что Архимед просил изобразить на своей гробнице?
+yawp	cahokia	number	20:Cahokia thirty	en	How large was Cahokia at its peak near present-day St Louis?	Сколько жителей было в Кахокии близ современного Сент-Луиса в период расцвета?
+yawp	equiano	boundary	70:Equiano hold,71:Equiano Igboland	ru	Что Эквиано вспоминал о трюме и почему сомневаются в месте его рождения?
+yawp	bacon	concept	85:landowners settlers	en	How did class tensions aggravate Bacon's Rebellion in Virginia?	Как классовые противоречия усугубили восстание Бэкона в Виргинии?
+yawp	stamp	term	128:Stamp diplomas	ru	Какие бумаги облагались гербовым сбором в марте 1765 года?
+yawp	attucks	typo	133:Crispus dockworker	en	Crispus Atucks dockworker Boston massacre
+yawp	confederation	number	148:Confederation vote	en	How many votes per state under the Articles of Confederation?	Сколько голосов имел штат по Статьям Конфедерации?
+yawp	whiskey	heading	168:Whiskey Treaty	en	The Whiskey Rebellion and Jay’s Treaty
+yawp	pardons	concept	169:pardoned treason	ru	Что случилось с двумя приговорёнными к смерти за участие в восстании из-за налога на виски?
+yawp	seneca	multiple	291:Seneca Stanton,368:Seneca Stanton	en	Stanton and the women's rights meeting in Seneca Falls	Стэнтон и съезд в защиту прав женщин в Сенека-Фолс
+yawp	cherokee	quote	337:Cherokee completed	en	“Sixteen thousand Cherokee embarked on the journey”
+yawp	gardner	caption	393:Gardner Hagerstown	ru	Чья фотография погибших у ограды на дороге в Хейгерстаун после сражения при Энтитеме?
+yawp	grants	number	424:confiscated 1866	ru	Кому в 1866 году вернули ранее конфискованные земли?	Who got the confiscated land back in 1866?
+yawp	waud	caption	435:Waud mob	en	Who shields people from the mob in Waud's 1868 illustration?

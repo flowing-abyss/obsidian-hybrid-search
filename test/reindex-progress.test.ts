@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, it, vi } from 'vitest';
+import { makePdf } from './helpers/pdf.js';
 
 const vault = mkdtempSync(path.join(tmpdir(), 'ohs-reindex-progress-'));
 vi.stubEnv('OBSIDIAN_VAULT_PATH', vault);
@@ -15,9 +16,11 @@ vi.stubEnv('OBSIDIAN_RESPECT_GITIGNORE', 'false');
 const db = await import('./helpers/owned-storage.js');
 const embedder = await import('../src/inference/embedder.js');
 const { config } = await import('../src/runtime/config.js');
+const { createIndexProgress } = await import('../src/indexing/indexer.js');
 const { createIndexService } = await import('../src/indexing/index-service.js');
 const originalBatchSize = config.batchSize;
 const originalTTY = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+const originalColumns = Object.getOwnPropertyDescriptor(process.stderr, 'columns');
 let service: ReturnType<typeof createIndexService>;
 let output: string;
 
@@ -53,6 +56,8 @@ afterEach(async () => {
   config.batchSize = originalBatchSize;
   if (originalTTY) Object.defineProperty(process.stderr, 'isTTY', originalTTY);
   else Reflect.deleteProperty(process.stderr, 'isTTY');
+  if (originalColumns) Object.defineProperty(process.stderr, 'columns', originalColumns);
+  else Reflect.deleteProperty(process.stderr, 'columns');
   rmSync(vault, { recursive: true, force: true });
 });
 afterAll(() => vi.unstubAllEnvs());
@@ -107,11 +112,88 @@ it.each([
   assert.ok(!completion.includes('remaining'));
   if (tty) {
     assert.match(initial, /0% \(0\/10 notes\)/);
+    assert.match(initial, /note-\d+\.md/);
     assert.ok(output.includes('\r\x1b[2K'));
   } else {
+    assert.doesNotMatch(output, /\.md/);
     for (const control of ['\r', '\x1b', '█', '░']) assert.ok(!output.includes(control));
     assert.match(output, /10\/10 \(100%\)\n/);
   }
+});
+
+it.each([false, true])(
+  'shows the PDF being embedded, not the next queued file, force=%s',
+  async (force) => {
+    process.stderr.isTTY = true;
+    for (const name of ['Alpha', 'Beta']) {
+      writeFileSync(
+        path.join(vault, name + '.pdf'),
+        makePdf(name + ' telescope observations of Jupiter.'),
+      );
+    }
+    const seen: string[] = [];
+    vi.mocked(embedder.embedDetailed).mockImplementation((texts) => {
+      const name = texts.join(' ').includes('Alpha') ? 'Alpha' : 'Beta';
+      const visible = output.match(/(?:Alpha|Beta)\.pdf/g)?.at(-1);
+      assert.equal(visible, name + '.pdf');
+      assert.doesNotMatch(output, /100%/);
+      seen.push(name);
+      return Promise.resolve(
+        texts.map(() => ({ ok: true as const, embedding: new Float32Array([1, 0, 0, 0]) })),
+      );
+    });
+    const result = await service.reindex({ force });
+    assert.equal(result.indexed, 2);
+    assert.deepEqual(new Set(seen), new Set(['Alpha', 'Beta']));
+    assert.ok(!output.includes(vault));
+    assert.match(output, /100%/);
+  },
+);
+
+it('keeps long Unicode names on a single safe row in a narrow terminal', () => {
+  process.stderr.isTTY = true;
+  Object.defineProperty(process.stderr, 'columns', { configurable: true, value: 32 });
+  const progress = createIndexProgress(2, 'Indexing vault...');
+  progress.trackFile!('X\n\x1b[31m.md')();
+  progress.trackFile!('書'.repeat(30) + 'Книга.md')();
+  progress.update(2);
+  progress.finish();
+  assert.ok(!output.includes('\x1b[31m'));
+  assert.ok(!output.includes('X\n'));
+  assert.ok(output.includes('…'));
+  assert.ok(output.includes('Книга.md'));
+  const plain = output.replaceAll('\x1b[2K', '').replaceAll('\x1b[1A', '');
+  for (const line of plain.split(/[\r\n]/)) {
+    assert.ok(line.replaceAll('書', 'xx').length < 32, JSON.stringify(line));
+  }
+  assert.ok(output.endsWith('\n\r\x1b[2K\x1b[1A\r\n'));
+});
+
+it('returns to an unfinished parallel note when a PDF completes', () => {
+  process.stderr.isTTY = true;
+  const progress = createIndexProgress(3, 'Indexing vault...');
+  const first = progress.trackFile!('Notes/First.md');
+  const second = progress.trackFile!('Notes/Second.md');
+  const book = progress.trackFile!('Book.PDF');
+  first();
+  assert.ok(output.endsWith('Book.PDF\x1b[1A\r'));
+  book();
+  assert.ok(output.endsWith('Notes/Second.md\x1b[1A\r'));
+  second();
+  progress.finish();
+});
+
+it('shows individual files for a targeted repair and clears the line at completion', async () => {
+  process.stderr.isTTY = true;
+  notes(2);
+  const progress = createIndexProgress(2, 'Repairing files...');
+  try {
+    await service.reindexFiles(['note-1.md', 'note-0.md'], progress.update, progress.trackFile);
+  } finally {
+    progress.finish();
+  }
+  assert.match(output, /note-1\.md.*50%.*note-0\.md.*100%/s);
+  assert.ok(output.endsWith('\n'));
 });
 
 it.each(['embedding', 'publication'] as const)(
@@ -201,6 +283,7 @@ it.each([false, true])('shows progress through the CLI with force=%s', (force) =
   );
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '');
+  assert.match(result.stderr, /note-\d+\.md/);
   assert.match(result.stderr, /0% \(0\/25 notes\)/);
   assert.match(result.stderr, /40% \(10\/25 notes\)/);
   assert.match(result.stderr, /100% \(25\/25 notes\)/);

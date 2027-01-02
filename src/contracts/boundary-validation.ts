@@ -23,6 +23,9 @@ export const SearchOptionsBoundarySchema = z.object({
   rerank: z.boolean().optional(),
   queries: z.array(z.string()).optional(),
   anchors: z.boolean().optional(),
+  pdf: z.boolean().optional(),
+  ext: z.enum(['md', 'pdf']).optional(),
+  within: z.string().min(1).optional(),
 });
 
 export const SearchToolArgumentsSchema = z.object({
@@ -42,9 +45,13 @@ export const SearchToolArgumentsSchema = z.object({
   snippet_length: NonNegativeIntegerSchema.optional(),
   rerank: z.boolean().optional(),
   anchors: z.boolean().optional(),
+  pdf: z.boolean().optional(),
+  ext: z.enum(['md', 'pdf']).optional(),
+  within: z.string().min(1).optional(),
 });
 
 export const ReadToolArgumentsSchema = z.object({
+  page: z.number().int().positive().optional(),
   paths: z.unknown(),
   snippet_length: NonNegativeIntegerSchema.optional(),
   related: z.boolean().optional(),

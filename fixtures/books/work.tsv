@@ -1,0 +1,56 @@
+book	id	kind	pages	original	query	translation
+intro	title	title	1:OpenIntro Statistics	en	OpenIntro Statistics Fourth Edition
+intro	sunscreen	concept	28:sunscreen exposure	ru	Почему статистическая связь солнцезащитного крема и рака кожи может ввести в заблуждение?	Why might the association between sunscreen use and skin cancer be misleading?
+intro	sampling	term	29:players teams	en	Example of simple random sampling from Major League Baseball teams
+intro	blinding	typo	38:blind doctors	en	Why keep doctors unaware of assignments in double-blind experimnets?
+intro	roulette	multiple	104:slots green,139:slots green	ru	Сколько зелёных ячеек в американской рулетке с 38 секторами?	How many green slots are there on a 38-slot American roulette wheel?
+intro	inversion	number	118:7 positive	en	What does the 7% false positive rate mean in the breast cancer example?
+intro	confidence	concept	202:net plausible	ru	Что такое доверительный интервал для доли и при чём тут рыболовная сеть?	What is a confidence interval for a proportion and how is it like a fishing net?
+intro	width	number	204:99 wider	en	Why cast a wider net at 99% confidence than at 95%?
+intro	solar	heading	207:solar 90	en	Interpreting confidence intervals in the solar energy poll
+intro	cpr	term	244:CPR thinner	ru	Как сравнивают выживаемость после реанимации при применении антикоагулянта?
+intro	baseball	table	326:0.00803 0.00158	ru	MLB дисперсионный анализ как проверить значение F около 5,077?
+intro	curves	caption	349:8.10 nonlinear	en	Why do the scatterplots in figure 8.10 show strong relationships but weak correlations?	Почему на диаграммах рассеяния на рис. 8.10 сильная зависимость и слабая корреляция?
+intro	variance	figure	400:9.9 variance	ru	Зачем на рисунке 9.9 строить модуль остатков против предсказаний?
+intro	auction	concept	408:wheels collinearity	ru	Почему при добавлении количества рулей Wii в модель меняется оценка эффекта состояния товара?	Why does including the number of Wii wheels change the estimated effect of item condition?
+algorithms	hanoi	recurrence	44:Hanoi moves	ru	Рекуррентное соотношение для числа ходов в Ханойской башне	Recurrence for the number of moves in the Tower of Hanoi
+algorithms	median	term	55:medians pivot	en	Why is the median of medians a good pivot?
+algorithms	karatsuba	concept	59:Karatsuba coefficient	ru	Как Карацуба восстанавливает средний коэффициент без четвёртого умножения?	How does Karatsuba recover the middle coefficient without a fourth multiplication?
+algorithms	pancakes	boundary	67:pancakes spatula,68:pancakes burned	en	What flip is legal in pancake sorting and how must the burnt side end up?
+algorithms	queens	caption	90:Gauss queens	ru	Каким массивом представлено первое решение Гаусса для восьми ферзей?
+algorithms	edit	table	133:ALTRUISTIC six	en	Where is the memoization table for ALGORITHM versus ALTRUISTIC?	Где таблица мемоизации для ALGORITHM и ALTRUISTIC?
+algorithms	huffman	quote	184:least recurse	en	“Merge the two least frequent letters”
+algorithms	boruvka	code	280:CountAndLabel AddAllSafeEdges	en	Borůvka pseudocode calling AddAllSafeEdges
+algorithms	negative	concept	293:touches cycle	ru	Мешает ли отрицательный цикл кратчайшему пути, если через него нельзя пройти из s в t?	Does a negative cycle rule out a shortest path if no route from s to t touches it?
+algorithms	integer	heading	352:integrality integer	en	Integrality Theorem for maximum flow
+algorithms	irrational	typo	353:irrational capacities	en	Ford-Fulkeron with irrational capacities
+algorithms	roundoff	concept	354:round infinite	ru	Как округление может зациклить поиск максимального потока?
+algorithms	cook	term	402:Cook satisfiability	ru	Что говорит теорема Кука и Левина о выполнимости схем?	What does the Cook-Levin theorem say about circuit satisfiability?
+nature	title	title	3:Simple Crowell	en	Simple Nature Benjamin Crowell
+nature	jack	concept	86:jack conservation	ru	Какой закон заменяет геометрию рычага при разборе гидравлического домкрата?	What conservation law replaces lever geometry when analyzing a hydraulic jack?
+nature	brachistochrone	boundary	93:1696 Bernoulli,94:Newton mint	en	Who posed the brachistochrone problem in 1696 and who solved it after work at the mint?	Кто поставил задачу о брахистохроне в 1696 году и кто решил её после работы на монетном дворе?
+nature	probe	figure	102:Pioneer hyperbolic	en	Why does the Pioneer trajectory look straight far from the sun in figure i?
+nature	resonance	term	175:driving natural	ru	При каком условии возникает резонанс вынужденных колебаний?
+nature	pulsar	number	272:pulses 2.0	en	Neutron star angular velocity 2.0 per second inferred from radio pulses
+nature	tire	units	319:tire 35	ru	Как изменится давление в шине после прогрева с 10 до 35 °C?	How does tire pressure change when it warms from 10 to 35 °C?
+nature	doppler	typo	368:rod vibrating	en	Dopler effect vibrating rod on water
+nature	observer	concept	369:observer stationary	ru	Будет ли сдвиг Доплера при неподвижном источнике и движущемся наблюдателе?
+nature	muons	multiple	408:muons dilation,409:muons relativity	en	Muon decay as a test of relativistic time dilation	Распад мюонов как проверка релятивистского замедления времени
+nature	interference	caption	412:Michelson 1887	ru	Где рисунки из оригинальной статьи Майкельсона и Морли 1887 года?
+nature	coaster	quote	541:coaster voltage	en	“high-voltage roller coaster”
+nature	collision	number	585:2017 simultaneously	ru	Какие два вида волн зарегистрировали одновременно при столкновении нейтронных звёзд в 2017 году?	Which two types of waves were detected together in the 2017 neutron star collision?
+nature	xrays	name	884:Geiger Bothe	en	Who tested a prediction about conservation laws using x-rays instead of visible light?
+art-a	plaster	term	45:secco wet	ru	Чем фреска по сырой штукатурке отличается от техники секко?	How does wet-plaster fresco differ from fresco secco?
+art-a	lines	multiple	57:crosshatching intersecting,77:crosshatching intersecting	en	What do intersecting marks do in crosshatching?	Какую роль играют пересекающиеся линии в перекрёстной штриховке?
+art-a	blue	term	64:lapis Renaissance	ru	Из какого камня делали глубокий синий пигмент в эпоху Возрождения?
+art-a	warm	concept	82:ultramarine cobalt	en	Which blue is warmer than cobalt in the glossary?
+art-a	vermeer	name	133:Vermeer cinnabar	ru	Какие минералы дали синие и красные оттенки в работе Вермеера?
+art-a	displacement	number	163:Salcedo 1985	en	How did Salcedo's 1550 chairs evoke displacement after the 1985 uprising?	Как 1550 стульев Сальседо напоминают о переселении людей после восстания 1985 года?
+art-b	printer	caption	18:Jost Printer	en	Artist behind the etching of a printer in figure 6.19
+art-b	buttress	figure	50:7.61 Amiens	ru	На какой схеме показан аркбутан собора в Амьене?
+art-b	nirvana	typo	54:Bodhisattva Nirvana	en	Why does a Bodhisatva postpone Nirvana?
+art-b	picasso	name	91:Picasso pavilion	ru	Для какого павильона в Париже Пикассо написал Гернику?	For which pavilion in Paris did Picasso paint Guernica?
+art-b	press	concept	92:Vietnam reporters	en	What access did nonmilitary reporters have in Vietnam?
+art-b	bamiyan	caption	96:Bamiyan destruction	ru	Сравнение фотографий большого Будды в Бамиане до и после разрушения	Photos comparing the taller Buddha at Bamiyan before and after destruction
+art-b	hope	number	137:2008 Fairey	en	Which colors did Fairey use on the 2008 HOPE poster?
+art-b	statue	visual	96:-	en	Which photo shows a minaret behind a statue leaning to the left?

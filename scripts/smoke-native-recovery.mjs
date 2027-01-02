@@ -51,6 +51,13 @@ function run(command, args, options = {}) {
     // Global npm 12 installs use the consumer's policy, not our root allowScripts.
     for (const line of result.stderr.split(/\r?\n/)) {
       if (!/^npm warn install-scripts[ \t]{2,}\S/.test(line)) continue;
+      // npm correctly blocks this optional donation prompt. Do not opt in to it.
+      if (
+        /^npm warn install-scripts[ \t]+tesseract\.js@7\.0\.0 \(postinstall: opencollective-postinstall \|\| true\)$/.test(
+          line,
+        )
+      )
+        continue;
       assert.match(
         line,
         /^npm warn install-scripts[ \t]+(?:obsidian-hybrid-search@\S+ \(prepare: |(?:onnxruntime-node|protobufjs)@\S+ \(postinstall: )/,

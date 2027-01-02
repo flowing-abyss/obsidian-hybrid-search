@@ -16,12 +16,16 @@ import { config } from '../runtime/config.js';
 import { getStoredEmbeddingDim, readIndexOwner, type PreparedIndexNote } from '../storage/db.js';
 import { IndexLeaseLostError } from '../storage/index-ownership.js';
 import { getReusableEmbeddings } from '../storage/index-queries.js';
+import { previousPdfInputs } from '../storage/pdf-queries.js';
 import {
   createDocumentTextProjector,
   embedChunksWithRecovery,
   type EmbeddedChunk,
 } from './chunk-embedding.js';
 import type { IndexRunContext } from './indexer.js';
+// The input identity predates the new extractor. Identical provider, token
+// policy and final embedding bytes remain reusable across extraction changes.
+const pdfInputVersion = 'pdfium-3.0.1-tess-v1';
 
 export function assertIndexRun(run: IndexRunContext): void {
   run.signal.throwIfAborted();
@@ -61,6 +65,7 @@ export async function prepareDocument(
     })
     .filter((chunk) => chunk.text.trim().length > 0);
   let embeddedChunks: EmbeddedChunk[] = [];
+  const pdfHashes = new WeakMap<Chunk, string>();
   let embeddingContext: string | null = null;
   if (semanticChunks.length > 0) {
     assertIndexRun(run);
@@ -91,7 +96,21 @@ export async function prepareDocument(
       boundaryIndex,
     );
     const inputHashes = new WeakMap<Chunk, string>();
+    const pdfKey = (input: string) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            pdfInputVersion,
+            modelName,
+            config.apiBaseUrl,
+            tokenPolicy.limit,
+            prepareEmbeddingInput(input, 'document'),
+          ]),
+        )
+        .digest('hex');
+    const prior = doc.pdf && run.reuseEmbeddings !== false ? previousPdfInputs(relPath) : undefined;
     const rememberInput = (chunk: Chunk, input: string): void => {
+      if (doc.pdf) pdfHashes.set(chunk, pdfKey(input));
       inputHashes.set(
         chunk,
         createHash('sha256')
@@ -152,6 +171,19 @@ export async function prepareDocument(
           onPreparedInput: rememberInput,
           embed: (texts) => {
             assertIndexRun(run);
+            if (prior?.size) {
+              const known = texts.map((text) => prior.get(pdfKey(text)));
+              const pending = texts.filter((_, i) => !known[i]);
+              const fresh = pending.length
+                ? embedDetailed(pending, 'document', { signal: run.signal })
+                : Promise.resolve([]);
+              return fresh.then((rows) => {
+                let at = 0;
+                return known.map((embedding) =>
+                  embedding ? { ok: true as const, embedding } : rows[at++]!,
+                );
+              });
+            }
             return embedDetailed(texts, 'document', { signal: run.signal });
           },
         });
@@ -177,6 +209,7 @@ export async function prepareDocument(
   }
   return {
     path: relPath,
+    pdf: doc.pdf,
     title,
     content,
     mtime,
@@ -192,6 +225,7 @@ export async function prepareDocument(
     chunks: embeddedChunks.map(({ chunk, embedding }) => ({
       text: chunk.text,
       embedding,
+      pdfInput: pdfHashes.get(chunk),
       headingPath: chunk.headingChain.length > 0 ? chunk.headingChain.join(' > ') : null,
       headingRanges: headingRanges(chunk.headingChain),
       start: chunk.charStart,

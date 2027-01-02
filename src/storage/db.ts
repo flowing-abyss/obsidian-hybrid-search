@@ -20,6 +20,7 @@ import {
   type FragmentRow,
 } from './document-text.js';
 import { bumpIndexVersion } from './index-state.js';
+import { hasPages, publishPages } from './pdf-index.js';
 import { prepareRead } from './read-statement.js';
 import { closeRenderer } from './snippets.js';
 
@@ -541,18 +542,19 @@ function cleanupNfcPaths(db: DB): boolean {
   return changed;
 }
 
-function restoreIgnorePatterns(db: DB): void {
-  if (process.env.OBSIDIAN_IGNORE_PATTERNS === undefined) {
-    const stored = db.prepare("SELECT value FROM settings WHERE key = 'ignore_patterns'").get() as
-      { value: string } | undefined;
-    if (stored?.value) {
-      try {
-        const patterns = JSON.parse(stored.value) as string[];
-        process.env.OBSIDIAN_IGNORE_PATTERNS = patterns.join(',');
-      } catch {
-        // Invalid JSON, ignore
-      }
-    }
+export function getStoredIgnorePatterns(): string | undefined {
+  const stored = getDb()
+    .prepare("SELECT value FROM settings WHERE key='ignore_patterns'")
+    .pluck()
+    .get();
+  if (typeof stored !== 'string') return undefined;
+  try {
+    const patterns: unknown = JSON.parse(stored);
+    if (Array.isArray(patterns) && patterns.every((pattern) => typeof pattern === 'string'))
+      return patterns.join(',');
+  } catch {
+    // Ignore malformed saved defaults.
+    return undefined;
   }
 }
 
@@ -679,7 +681,10 @@ export function openDb({ rebuild = false }: { rebuild?: boolean } = {}): DB {
         _ownership.release(lease);
       }
     }
-    restoreIgnorePatterns(db);
+    if (process.env.OBSIDIAN_IGNORE_PATTERNS === undefined) {
+      const saved = getStoredIgnorePatterns();
+      if (saved !== undefined) process.env.OBSIDIAN_IGNORE_PATTERNS = saved;
+    }
     return db;
   } catch (err) {
     _ownership = null;
@@ -914,7 +919,7 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
   const exact = getNoteByPath(normalized);
   if (exact) return { type: 'resolved', path: exact.path };
 
-  if (!normalized.endsWith('.md')) {
+  if (!/\.(?:md|pdf)$/i.test(normalized)) {
     const withExtension = `${normalized}.md`;
     const withExtensionNote = getNoteByPath(withExtension);
     if (withExtensionNote) return { type: 'resolved', path: withExtensionNote.path };
@@ -923,10 +928,13 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
   const inputFileName = normalized.split('/').pop() ?? normalized;
   const basename = inputFileName.endsWith('.md') ? inputFileName.slice(0, -3) : inputFileName;
   if (!basename) return undefined;
+  const pdf = /\.pdf$/i.test(inputFileName);
+  if (pdf && normalized !== inputFileName) return undefined;
+  const file = pdf ? inputFileName : basename + '.md';
 
   const rows = db
-    .prepare('SELECT path FROM notes WHERE path = ? OR path LIKE ? ORDER BY path')
-    .all(`${basename}.md`, `%/${basename}.md`) as { path: string }[];
+    .prepare("SELECT path FROM notes WHERE path = ? OR path LIKE ? ESCAPE '!' ORDER BY path")
+    .all(file, '%/' + file.replace(/[!%_]/g, '!$&')) as { path: string }[];
 
   if (rows.length === 0) return undefined;
   if (rows.length === 1) return { type: 'resolved', path: rows[0]!.path };
@@ -934,6 +942,7 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
 }
 
 export interface PreparedIndexNote {
+  pdf?: import('../content/document.js').PdfSpan[];
   sourceCtime?: number;
   path: string;
   title: string;
@@ -956,6 +965,7 @@ export interface PreparedIndexNote {
     charStart?: number | null;
     charEnd?: number | null;
     sourceSpans?: readonly SourcePart[] | null;
+    pdfInput?: string;
     start?: number;
     end?: number;
     page?: number;
@@ -1110,6 +1120,9 @@ export function upsertNote(
       if (!existing || existing.title !== note.title || existing.aliases !== aliasesJson)
         invalidateWikiLinks(db);
 
+      // An existing Markdown note may already reference a newly indexed PDF.
+      if (!existing && note.pdf)
+        db.prepare("DELETE FROM settings WHERE key='markdown_links_v1'").run();
       if (existing) deleteVecChunksForNote(db, existing.id);
       const noteId = writeDocument(db, note, aliasesJson, existing?.id);
       if (existing) db.prepare('DELETE FROM chunks WHERE note_id = ?').run(noteId);
@@ -1178,6 +1191,7 @@ function writeDocument(
 }
 
 function insertChunks(db: DB, noteId: number, note: PreparedIndexNote): void {
+  publishPages(db, noteId, note);
   const { chunks } = note;
   if (!chunks.length) return;
   const insertChunk = db.prepare(
@@ -1209,6 +1223,8 @@ function insertChunks(db: DB, noteId: number, note: PreparedIndexNote): void {
       // sqlite-vec vec0 requires INTEGER (BigInt), not REAL (JS number)
       const chunkId = BigInt(result.lastInsertRowid);
       insertVec.run(chunkId, embedding);
+      if (chunk.pdfInput)
+        db.prepare('INSERT INTO pdf_inputs VALUES(?,?)').run(chunkId, chunk.pdfInput);
     }
   }
 }
@@ -1288,6 +1304,8 @@ export function deleteNote(lease: IndexLease, notePath: string, keepLinks = fals
     db.prepare('DELETE FROM note_urls WHERE from_path = ?').run(notePath);
     db.prepare('DELETE FROM notes WHERE id = ?').run(note.id);
     invalidateWikiLinks(db);
+    if (/\.pdf$/i.test(notePath))
+      db.prepare("DELETE FROM settings WHERE key='markdown_links_v1'").run();
     logEvent('deleted', notePath);
     bumpDbVersion();
   });
@@ -1721,16 +1739,26 @@ export function getNotesNeedingRepair(): string[] {
       .prepare(
         `SELECT path FROM index_failures WHERE operation='index' AND path<>''
     UNION SELECT n.path FROM notes n JOIN chunks c ON c.note_id=n.id WHERE c.embedding_status='failed'
+    ${hasPages(getDb()) ? 'UNION SELECT n.path FROM notes n JOIN pdf_pages p ON n.id=p.note_id WHERE p.unreadable<>0' : ''}
     ORDER BY path`,
       )
       .all() as Array<{ path: string }>
   ).map((row) => row.path);
 }
 
-/**
- * Returns paths of notes that should be removed because they now match ignore patterns.
- * Stores new patterns in settings. Returns empty array if patterns unchanged.
- */
+export function saveIgnoreSettings(
+  lease: IndexLease,
+  patterns: readonly string[],
+  signature: string,
+): void {
+  withIndexMutation(lease, () => {
+    const set = getDb().prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    set.run('ignore_patterns', JSON.stringify([...patterns].sort((a, b) => a.localeCompare(b))));
+    set.run('ignore_state_signature', signature);
+  });
+}
+
+/** Remove newly ignored notes and store the rules in the same transaction. */
 export function cleanupIgnoredNotes(
   lease: IndexLease,
   patterns: string[],
@@ -1738,50 +1766,19 @@ export function cleanupIgnoredNotes(
   isIgnoredPath: (path: string) => boolean = isIgnored,
 ): string[] {
   return withIndexMutation(lease, () => {
-    const paths = pathsForIgnoreChange(patterns, signature, isIgnoredPath);
+    const db = getDb();
+    const stored = db
+      .prepare("SELECT value FROM settings WHERE key='ignore_state_signature'")
+      .pluck()
+      .get();
+    if (stored === signature && getStoredIgnorePatterns() !== undefined) return [];
+    saveIgnoreSettings(lease, patterns, signature);
+    const paths = (db.prepare('SELECT path FROM notes').all() as { path: string }[])
+      .map((r) => r.path)
+      .filter(isIgnoredPath);
     for (const notePath of paths) deleteNote(lease, notePath, true);
     return paths;
   });
-}
-
-function pathsForIgnoreChange(
-  patterns: string[],
-  signature = getIgnoreSignature(),
-  isIgnoredPath: (path: string) => boolean = isIgnored,
-): string[] {
-  const db = getDb();
-  const patternsKey = 'ignore_patterns';
-  const signatureKey = 'ignore_state_signature';
-  const storedPatterns = db
-    .prepare(`SELECT value FROM settings WHERE key = '${patternsKey}'`)
-    .get() as { value: string } | undefined;
-  const stored = db.prepare(`SELECT value FROM settings WHERE key = '${signatureKey}'`).get() as
-    { value: string } | undefined;
-  const storedSignature = storedPatterns ? stored : undefined;
-  const patternsJson = JSON.stringify([...patterns].sort((a, b) => a.localeCompare(b)));
-
-  if (storedSignature && storedSignature.value === signature) return [];
-
-  db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('${patternsKey}', ?)`).run(
-    patternsJson,
-  );
-  db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('${signatureKey}', ?)`).run(
-    signature,
-  );
-
-  if (!storedSignature) {
-    // No stored patterns — check if DB has notes
-    // If yes, this is a "reset" scenario, need to filter by new patterns
-    // If no, this is truly a first run
-    const noteCount = (db.prepare('SELECT COUNT(*) as c FROM notes').get() as { c: number }).c;
-    if (noteCount === 0) return [];
-  }
-
-  // Return all DB paths that match the new ignore patterns
-  const allPaths = (db.prepare('SELECT path FROM notes').all() as { path: string }[])
-    .map((r) => r.path)
-    .filter((p) => isIgnoredPath(p));
-  return allPaths;
 }
 
 export function saveConfigMeta(
@@ -2033,7 +2030,15 @@ export function recordIndexFailure(
   });
 }
 
-export function hasIndexFailure(notePath: string, operation: string, fingerprint: string): boolean {
+export function hasIndexFailure(
+  notePath: string,
+  operation: string,
+  fingerprint?: string,
+): boolean {
+  if (fingerprint === undefined)
+    return !!getDb()
+      .prepare('SELECT 1 FROM index_failures WHERE path=? AND operation=?')
+      .get(notePath, operation);
   return !!getDb()
     .prepare('SELECT 1 FROM index_failures WHERE path=? AND operation=? AND fingerprint=?')
     .get(notePath, operation, fingerprint);

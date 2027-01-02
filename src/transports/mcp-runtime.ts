@@ -2,6 +2,7 @@ import { Server, type ListToolsResult } from '@modelcontextprotocol/server';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPdf } from '../content/pdf.js';
 import {
   formatValidationError,
   parseStringArrayParam,
@@ -19,7 +20,7 @@ import {
 } from '../indexing/index-service.js';
 import { activeModelName, primeEmbeddingDim } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
-import { isAmbiguousNotePathError, readNotes, search } from '../search/searcher.js';
+import { isAmbiguousNotePathError, readDocuments, search } from '../search/searcher.js';
 import {
   applyDbConfigDefaults,
   getStats,
@@ -210,6 +211,9 @@ async function callSearchTool(a: Record<string, unknown>): Promise<McpToolResult
   try {
     results = await search(inputStr, {
       mode: searchArgs.mode,
+      ...(searchArgs.within !== undefined && { within: searchArgs.within }),
+      ...(searchArgs.ext !== undefined && { ext: searchArgs.ext }),
+      pdf: searchArgs.pdf === true,
       scope,
       limit: searchArgs.limit,
       threshold: searchArgs.threshold,
@@ -231,7 +235,13 @@ async function callSearchTool(a: Record<string, unknown>): Promise<McpToolResult
     }
     throw err;
   }
-  return textResult(JSON.stringify({ results }, null, 2));
+  return textResult(
+    JSON.stringify(
+      { results: searchArgs.pdf ? results : results.filter((r) => !isPdf(r.path)) },
+      null,
+      2,
+    ),
+  );
 }
 
 async function callReindexTool(
@@ -284,7 +294,7 @@ async function callStatusTool(
   return textResult(statusText);
 }
 
-function callReadTool(a: Record<string, unknown>): McpToolResult {
+async function callReadTool(a: Record<string, unknown>): Promise<McpToolResult> {
   const parsed = ReadToolArgumentsSchema.safeParse(a);
   if (!parsed.success) {
     return validationErrorResult(formatValidationError('read arguments', parsed.error));
@@ -299,7 +309,8 @@ function callReadTool(a: Record<string, unknown>): McpToolResult {
     );
   }
   const pathsArray: string[] = Array.isArray(rawPaths) ? rawPaths : rawPaths ? [rawPaths] : [];
-  const results = readNotes(pathsArray, {
+  const results = await readDocuments(pathsArray, {
+    page: readArgs.page,
     snippetLength: readArgs.snippet_length,
     related: readArgs.related !== false,
   });
@@ -435,6 +446,16 @@ export function createMcpServer(runtime: McpRuntime): Server {
                 'Enable cross-encoder reranking after hybrid retrieval for better ordering when result precision matters. Adds latency and downloads/caches a ~570MB model on first use. ' +
                 'Only applies to hybrid mode; do not use for exact title, alias, or keyword lookups. Default: false.',
             },
+            ext: {
+              type: 'string',
+              enum: ['md', 'pdf'],
+              description: 'Restrict format before applying limit.',
+            },
+            pdf: {
+              type: 'boolean',
+              description:
+                'Set true to include PDF files alongside Markdown. PDF results use page (one-based physical page) and optional pages (other matches). Pass the path and page to read.',
+            },
             anchors: {
               type: 'boolean',
               description:
@@ -444,6 +465,23 @@ export function createMcpServer(runtime: McpRuntime): Server {
                 'Use when building a UI that renders the note and needs to scroll to the matched region. ' +
                 'Default: false.',
             },
+          },
+        },
+      },
+      {
+        name: toolName('search_within'),
+        description:
+          'Rank distinct passages in one exact vault-relative path. Set pdf to true for PDF pages.',
+        inputSchema: {
+          type: 'object',
+          required: ['query', 'within'],
+          properties: {
+            query: { type: 'string' },
+            within: { type: 'string' },
+            pdf: { type: 'boolean' },
+            mode: { type: 'string', enum: ['hybrid', 'semantic', 'fulltext'] },
+            limit: { type: 'integer' },
+            snippet_length: { type: 'integer' },
           },
         },
       },
@@ -499,6 +537,12 @@ export function createMcpServer(runtime: McpRuntime): Server {
                 'Accepts a single string or an array.',
               oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
             },
+            page: {
+              type: 'integer',
+              minimum: 1,
+              description:
+                'Physical PDF page to read (default 1). PDF excerpts default to 2000 characters, maximum 16000.',
+            },
             snippet_length: {
               type: 'number',
               description:
@@ -524,6 +568,10 @@ export function createMcpServer(runtime: McpRuntime): Server {
       const a: Record<string, unknown> = args ?? {};
 
       try {
+        if (isTool(name, 'search_within')) {
+          if (!a.within) return validationErrorResult('Missing document path');
+          return await callSearchTool(a);
+        }
         if (isTool(name, 'search')) {
           return await callSearchTool(a);
         }
@@ -537,7 +585,7 @@ export function createMcpServer(runtime: McpRuntime): Server {
         }
 
         if (isTool(name, 'read')) {
-          return callReadTool(a);
+          return await callReadTool(a);
         }
 
         return validationErrorResult(`Unknown tool: ${name}`);

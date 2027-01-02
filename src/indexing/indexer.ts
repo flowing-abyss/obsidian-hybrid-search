@@ -12,9 +12,10 @@ import {
 } from '../content/document.js';
 import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
 import { parseWikilinks } from '../content/note-extractor.js';
+import { isPdf, pdfDocument, PdfExtractionError, pdfLimit, pdfVersion } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
-import { activeModelName } from '../inference/embedder.js';
+import { activeModelName, useRemoteEmbeddings } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
 import type { ChunkPolicy } from '../storage/db.js';
 import {
@@ -50,7 +51,7 @@ import {
   createIgnorePolicyForFiles,
   type IgnorePolicy,
 } from '../vault/ignore.js';
-import { statNoteSource } from '../vault/note-source.js';
+import { createNoteSourceReader, statNoteSource } from '../vault/note-source.js';
 import { prepareChunkPolicy } from './chunk-policy.js';
 import {
   ContentFilterBatchCancelledError,
@@ -59,9 +60,11 @@ import {
 } from './content-filter.js';
 import { assertIndexRun, prepareDocument } from './document.js';
 import { reportIndexProgress, type IndexRunContext as OwnerRunContext } from './index-owner.js';
+import { createFileIndicator, terminalWidth } from './index-terminal.js';
 import { retryIndexWrite } from './index-write.js';
 
 export interface IndexRunContext extends OwnerRunContext {
+  trackFile?: (file: string) => () => void;
   chunkPolicy?: ChunkPolicy;
   readonly contentFilter?: ContentFilter;
   readonly contentPolicySignature?: string;
@@ -206,6 +209,10 @@ function resolveMarkdownReferencesForNote(
   };
 }
 
+function supportedDocument(name: string) {
+  return name.endsWith('.md') || isPdf(name);
+}
+
 function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generator<string> {
   let entries: { name: string; isDirectory(): boolean; isFile(): boolean }[];
   try {
@@ -224,7 +231,7 @@ function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generat
       if (!policy.isIgnored(rel + '/')) {
         yield* walkDir(full, policy);
       }
-    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+    } else if (entry.isFile() && supportedDocument(entry.name)) {
       yield full;
     }
   }
@@ -278,7 +285,15 @@ class SourcePreparationError extends Error {
 
 async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await readFile(fullPath, 'utf-8');
+    const pdf = isPdf(fullPath);
+    if (pdf && stat.size > pdfLimit) throw new PdfExtractionError('PDF exceeds 192 MiB');
+    const raw = pdf
+      ? await createNoteSourceReader(config.vaultPath).binary(
+          toPhysicalRelativePath(fullPath),
+          pdfLimit,
+        )
+      : await readFile(fullPath, 'utf-8');
+    if (raw === null) throw new Error('PDF changed during read. Retry after the edits settle.');
     const current = statNoteSource(config.vaultPath, fullPath);
     if (
       current.mtimeMs === stat.mtimeMs &&
@@ -303,7 +318,28 @@ export async function prepareIndexFile(
   }
 }
 
-async function prepareIndexFileWithSource(
+// Serialize the entire PDF preparation, including binary reads and model batches.
+// The Markdown batch size is unrelated to the memory cost of a long book.
+let pdfQueue = Promise.resolve();
+function prepareIndexFileWithSource(...args: Parameters<typeof prepareSource>) {
+  // A queued PDF may spend minutes waiting for another book. Only report it
+  // once it owns the slot, through extraction and the last embedding batch.
+  const prepare = () => {
+    const [run, file] = args;
+    if (!run.trackFile) return prepareSource(...args);
+    const done = run.trackFile(toPhysicalRelativePath(file));
+    return prepareSource(...args).finally(done);
+  };
+  if (!isPdf(args[1])) return prepare();
+  const job = pdfQueue.then(prepare);
+  pdfQueue = job.then(
+    () => {},
+    () => {},
+  );
+  return job;
+}
+
+async function prepareSource(
   run: IndexRunContext,
   fullPath: string,
   contextLength: number,
@@ -314,12 +350,22 @@ async function prepareIndexFileWithSource(
   const relPath = toVaultRelativePath(fullPath);
   if (policy.isIgnored(relPath)) return { kind: 'ignored' };
   let stat: Stats;
-  let raw: string;
+  let raw: string | Buffer;
   let hash: string;
   try {
     stat = statNoteSource(config.vaultPath, fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
-    if (existing && existing.mtime === stat.mtimeMs && existing.source_ctime === stat.ctimeMs) {
+    const prefix = isPdf(fullPath) ? pdfVersion + ':' : '';
+    if (prefix && useRemoteEmbeddings() && process.env.OBSIDIAN_PDF_REMOTE !== 'true')
+      throw new Error(
+        'PDF requires local embeddings or consent to the configured provider via OBSIDIAN_PDF_REMOTE=true',
+      );
+    if (
+      existing &&
+      (!prefix || existing.hash?.startsWith(prefix)) &&
+      existing.mtime === stat.mtimeMs &&
+      existing.source_ctime === stat.ctimeMs
+    ) {
       return {
         kind: 'unchanged',
         path: relPath,
@@ -329,7 +375,7 @@ async function prepareIndexFileWithSource(
       };
     }
     ({ stat, raw } = await readStableSource(fullPath, stat));
-    hash = createHash('sha256').update(raw).digest('hex');
+    hash = prefix + createHash('sha256').update(raw).digest('hex');
     if (existing && existing.hash === hash) {
       return {
         kind: 'unchanged',
@@ -346,9 +392,13 @@ async function prepareIndexFileWithSource(
     throw error;
   }
   // A later edit must not be suppressed by a failure from this source snapshot.
-  const fingerprint = sourceFingerprint(run, stat);
+  const fingerprint = sourceFingerprint(run, stat, fullPath);
   try {
-    return await prepareIndexSource(run, fullPath, contextLength, stat, raw, hash);
+    const preparation =
+      force && isPdf(fullPath) && run.reuseEmbeddings === undefined
+        ? { ...run, reuseEmbeddings: false }
+        : run;
+    return await prepareIndexSource(preparation, fullPath, contextLength, stat, raw, hash);
   } catch (error) {
     throw new SourcePreparationError(fingerprint, error);
   }
@@ -359,7 +409,7 @@ async function prepareIndexSource(
   fullPath: string,
   contextLength: number,
   stat: Stats,
-  raw: string,
+  raw: string | Buffer,
   hash: string,
 ): Promise<Extract<PreparedFile, { kind: 'prepared' }>> {
   const relPath = toVaultRelativePath(fullPath);
@@ -371,12 +421,19 @@ async function prepareIndexSource(
       version: hash,
       mtime: stat.mtimeMs,
       extract: (signal) =>
-        markdownDocument(
-          raw,
-          path.basename(fullPath, '.md'),
-          contextLength,
-          filter ? (body) => filter.project(body, { signal }) : undefined,
-        ),
+        typeof raw === 'string'
+          ? markdownDocument(
+              raw,
+              path.basename(fullPath, '.md'),
+              contextLength,
+              filter ? (body) => filter.project(body, { signal }) : undefined,
+            )
+          : pdfDocument(
+              raw,
+              path.parse(fullPath).name,
+              signal,
+              filter ? (text) => filter.project(text, { signal }) : undefined,
+            ),
     },
     contextLength,
   );
@@ -465,6 +522,16 @@ function resolvePreparedReferences(
   return createPreparedReferenceResolver(rows)({ ...note, targets });
 }
 
+function confirmUnchanged(
+  run: IndexRunContext,
+  prepared: Extract<PreparedFile, { kind: 'unchanged' }>,
+) {
+  if (prepared.updateMtime)
+    updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
+  if (isPdf(prepared.path) && hasIndexFailure(prepared.path, 'index'))
+    clearIndexFailures(run.lease, prepared.path, 'index');
+}
+
 export async function indexFile(
   run: IndexRunContext,
   fullPath: string,
@@ -474,6 +541,13 @@ export async function indexFile(
 ): Promise<'indexed' | 'skipped' | { error: string; cause?: unknown }> {
   let attemptedFingerprint = fileFingerprint(fullPath, run);
   try {
+    if (isPdf(fullPath)) {
+      // Retry keys are NFD. On case-sensitive filesystems the physical file
+      // may have a different Unicode spelling, including in parent folders.
+      fullPath =
+        createNoteSourceReader(config.vaultPath).physicalPath(toPhysicalRelativePath(fullPath)) ??
+        fullPath;
+    }
     const chunkPolicy = await prepareChunkPolicy(run, false, contextLength);
     const preparationPolicy =
       policy ?? createIgnorePolicyForFiles([toPhysicalRelativePath(fullPath)]);
@@ -512,11 +586,10 @@ export async function indexFile(
         throw new Error(`ENOENT: note no longer exists, ${prepared.path}`);
       }
       if (prepared.kind === 'unchanged') {
-        if (prepared.updateMtime)
-          updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
+        confirmUnchanged(run, prepared);
         return 'skipped';
       }
-      attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint);
+      attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint, fullPath);
       const published = await retryIndexWrite(run, () =>
         withIndexMutation(run.lease, () => {
           // Recheck only after SQLite admits this attempt. A busy wait may have
@@ -615,11 +688,12 @@ export async function populateMissingLinks(run: IndexRunContext): Promise<void> 
   await runWithDatabaseRecovery(run, 'wiki link repair', () =>
     storePopulateMissingLinks(run.lease, createWikilinkResolver()),
   );
+  await populateMissingMarkdownReferences(run);
 }
 
 /**
- * One-time migration: populate resolved Markdown file links and external URLs
- * from indexed target metadata for all notes indexed before this feature existed.
+ * Populate resolved Markdown file links and external URLs after migration or a PDF catalog change
+ * using the stored unresolved targets.
  */
 // eslint-disable-next-line @typescript-eslint/require-await
 export async function populateMissingMarkdownReferences(run: IndexRunContext): Promise<void> {
@@ -723,14 +797,20 @@ const ETA_WARMUP_BATCHES = 3;
 
 export function renderProgressLine(processed: number, total: number, etaStr: string): string {
   const pct = total > 0 ? processed / total : 1;
-  const filled = Math.round(pct * PROGRESS_BAR_WIDTH);
-  const bar = '█'.repeat(filled) + '░'.repeat(PROGRESS_BAR_WIDTH - filled);
   const pctLabel = `${Math.round(pct * 100)}%`.padStart(4);
-  return `  ${bar}  ${pctLabel} (${processed}/${total} notes)${etaStr}`;
+  const width = terminalWidth();
+  const counts = `${pctLabel} (${processed}/${total} notes)`;
+  const label = counts.length + etaStr.length + 10 <= width ? counts + etaStr : counts;
+  const size = Math.min(PROGRESS_BAR_WIDTH, width - label.length - 4);
+  if (size < 3) return (counts.length <= width ? counts : pctLabel.trim()).slice(0, width);
+  const filled = Math.round(pct * size);
+  const bar = '█'.repeat(filled) + '░'.repeat(size - filled);
+  return `  ${bar}  ${label}`;
 }
 
 export function createIndexProgress(total: number, header: string) {
   const isTTY = process.stderr.isTTY === true;
+  const indicator = isTTY ? createFileIndicator() : undefined;
   const logEvery = Math.max(config.batchSize, Math.floor(total / 10));
   let completedBatches = 0;
   process.stderr.write(`${header}\n`);
@@ -738,7 +818,8 @@ export function createIndexProgress(total: number, header: string) {
   const startTime = Date.now();
 
   return {
-    update(processed: number): void {
+    trackFile: indicator?.trackFile,
+    update(this: void, processed: number): void {
       completedBatches++;
       const elapsedSec = (Date.now() - startTime) / 1000;
       const rate = elapsedSec > 0 ? processed / elapsedSec : 0;
@@ -756,7 +837,7 @@ export function createIndexProgress(total: number, header: string) {
       }
     },
     finish(): void {
-      if (isTTY) process.stderr.write('\n');
+      indicator?.finish();
     },
   };
 }
@@ -803,6 +884,7 @@ export async function indexVaultSync(
   const progress = createIndexProgress(files.length, header);
   const startTime = Date.now();
 
+  run.trackFile = progress.trackFile;
   try {
     for (let i = 0; i < files.length; i += config.batchSize) {
       const batch = files.slice(i, i + config.batchSize);
@@ -822,6 +904,7 @@ export async function indexVaultSync(
       progress.update(processed);
     }
   } finally {
+    run.trackFile = undefined;
     progress.finish();
   }
   const elapsed = formatDuration((Date.now() - startTime) / 1000);
@@ -834,6 +917,10 @@ export async function indexVaultSync(
     process.stderr.write(`  ${e.path}: ${e.error}\n`);
   }
   if (options.requireClean === true && result.errors.length > 0) {
+    if (result.errors.every(({ path: file }) => isPdf(file)))
+      throw new Error(
+        'PDF coverage is partial. Other files remain searchable. Check ohs status and retry with ohs reindex --errors.',
+      );
     throw new Error(
       `Full-vault reindex failed with ${result.errors.length} error${
         result.errors.length > 1 ? 's' : ''
@@ -870,15 +957,21 @@ function fileFingerprint(fullPath: string, run: IndexRunContext): string {
   } catch {
     /* Missing paths retry when created. */
   }
-  return sourceFingerprint(run, stat);
+  return sourceFingerprint(run, stat, fullPath);
 }
 
-function sourceFingerprint(
+export function sourceFingerprint(
   run: IndexRunContext,
   stat: Pick<Stats, 'mtimeMs' | 'ctimeMs' | 'size'> | undefined,
+  fullPath: string,
 ): string {
+  const pdf = isPdf(fullPath)
+    ? pdfVersion + ':' + String(process.env.OBSIDIAN_PDF_REMOTE === 'true') + ':'
+    : '';
   const fingerprint = stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : 'missing';
-  return `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`;
+  return (
+    pdf + `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`
+  );
 }
 
 interface IndexQueue {
@@ -1090,7 +1183,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
               // here would hide unlink events for all of its former children.
               return watcherPolicy.isIgnored(rel) && watcherPolicy.isIgnored(rel + '/');
             }
-            if (!base.endsWith('.md')) return true;
+            if (!supportedDocument(base)) return true;
             return watcherPolicy.isIgnored(rel);
           },
           persistent: true,
@@ -1209,7 +1302,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
             schedulePolicyRefresh();
             return;
           }
-          if (!filePath.endsWith('.md')) return;
+          if (!supportedDocument(filePath)) return;
           handleFileChange(filePath);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1240,7 +1333,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
               schedulePolicyRefresh();
               return;
             }
-            if (!filePath.endsWith('.md')) return;
+            if (!supportedDocument(filePath)) return;
             const rel = toVaultRelativePath(filePath);
             if (hasIndexFailure(rel, 'delete', fileFingerprint(filePath, run))) return;
             const existing = fileDelays.get(filePath);

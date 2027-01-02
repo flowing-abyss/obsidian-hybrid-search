@@ -1,8 +1,14 @@
 import path from 'node:path';
+import { PdfExtractionError } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { activeModelName, getEmbeddingDim, primeEmbeddingDim } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
-import { getStoredEmbeddingDim, withIndexMutation } from '../storage/db.js';
+import {
+  getStoredEmbeddingDim,
+  recordIndexFailure,
+  saveIgnoreSettings,
+  withIndexMutation,
+} from '../storage/db.js';
 import { IndexLeaseLostError } from '../storage/index-ownership.js';
 import {
   beginRebuild,
@@ -24,9 +30,31 @@ import {
   createPreparedReferenceResolver,
   prepareIndexFile,
   scanVault,
+  sourceFingerprint,
   type IndexResult,
   type IndexRunContext,
 } from './indexer.js';
+
+type FailedPdfs = Map<string, { fingerprint: string; error: PdfExtractionError }>;
+
+function reportUnreadable(unreadable: FailedPdfs) {
+  const errors = Array.from(unreadable, ([file, { error }]) => ({
+    path: file,
+    error: error.message,
+  }));
+  if (errors.length) {
+    for (const entry of errors) process.stderr.write(`  ${entry.path}: ${entry.error}\n`);
+    process.stderr.write(
+      'PDF coverage is partial. Check ohs status and retry with ohs reindex --errors.\n',
+    );
+  }
+  return errors;
+}
+
+function recordUnreadable(run: IndexRunContext, unreadable: FailedPdfs) {
+  for (const [file, failed] of unreadable)
+    recordIndexFailure(run.lease, file, 'index', failed.fingerprint, failed.error);
+}
 
 /** Build away from active rows, then publish the complete compatible snapshot. */
 export async function rebuildIndex(
@@ -71,9 +99,11 @@ export async function rebuildIndex(
         files.length,
         pass === 0 ? 'Reindexing vault...' : 'Checking changed notes...',
       );
+      preparationRun.trackFile = progress.trackFile;
       const policy = createIgnorePolicy();
       const prior = new Map(readRebuildNotes(id).map((row) => [row.note.path, row]));
       const present = new Set<string>();
+      const unreadable: FailedPdfs = new Map();
       for (let i = 0; i < files.length; i += config.batchSize) {
         const outcomes = await Promise.allSettled(
           files.slice(i, i + config.batchSize).map(async (file) => {
@@ -102,7 +132,18 @@ export async function rebuildIndex(
               contextLength,
               policy,
               true,
-            );
+            ).catch((error: unknown) => {
+              run.signal.throwIfAborted();
+              if (!(error instanceof PdfExtractionError)) throw error;
+              // Never publish an older staged edition for a failed replacement.
+              unreadable.set(relative, {
+                error,
+                fingerprint: sourceFingerprint(run, current, file),
+              });
+              removeRebuildNote(run.lease, id, relative);
+              return null;
+            });
+            if (!prepared) return;
             if (prepared.kind === 'prepared')
               stageRebuildNote(
                 run.lease,
@@ -137,9 +178,10 @@ export async function rebuildIndex(
         setRebuildReferences(run.lease, id, row.note.path, resolveReferences(row.note));
       const published = await retryIndexWrite(run, () =>
         withIndexMutation(run.lease, () => {
-          const finalFiles = scanVault(undefined, run);
+          const finalPolicy = createIgnorePolicy();
+          const finalFiles = scanVault(finalPolicy, run);
           const stable =
-            finalFiles.length === rows.length &&
+            finalFiles.length === rows.length + unreadable.size &&
             finalFiles.every((file) => {
               const relative = normalizeNotePath(
                 path.relative(config.vaultPath, file).split(path.sep).join('/'),
@@ -147,6 +189,8 @@ export async function rebuildIndex(
               const row = byPath.get(relative);
               try {
                 const stat = statNoteSource(config.vaultPath, file);
+                const failed = unreadable.get(relative);
+                if (failed) return failed.fingerprint === sourceFingerprint(run, stat, file);
                 return (
                   row &&
                   row.mtime === stat.mtimeMs &&
@@ -166,6 +210,8 @@ export async function rebuildIndex(
             });
           if (!stable) return false;
           publishRebuild(run.lease, id);
+          saveIgnoreSettings(run.lease, config.ignorePatterns, finalPolicy.signature());
+          recordUnreadable(run, unreadable);
           return true;
         }),
       );
@@ -173,7 +219,8 @@ export async function rebuildIndex(
       staged = false;
       bumpIndexVersion();
       process.stderr.write(`Done. ${rows.length} notes indexed.\n`);
-      return { indexed: rows.length, skipped: 0, errors: [] };
+      const errors = reportUnreadable(unreadable);
+      return { indexed: rows.length, skipped: 0, errors };
     }
     throw new Error(
       'The vault kept changing during reindex; existing index preserved. Retry after the edits settle.',

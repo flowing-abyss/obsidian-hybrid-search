@@ -1,20 +1,21 @@
 import Table from 'cli-table3';
 import { Command } from 'commander';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import pc from 'picocolors';
+import { isPdf } from '../content/pdf.js';
 import { parseCliIntegerOption, parseCliNumberOption } from '../contracts/boundary-validation.js';
 import { getChunkPolicyStatus, getIndexContextLength } from '../indexing/chunk-policy.js';
 import { createIndexService, openIndexDatabase } from '../indexing/index-service.js';
-import { formatDuration, renderProgressLine } from '../indexing/indexer.js';
+import { createIndexProgress, formatDuration } from '../indexing/indexer.js';
 import { activeModelName, primeEmbeddingDim } from '../inference/embedder.js';
 import { MAX_CPU_THREADS, saveCpuThreads } from '../inference/inference-settings.js';
 import { enableModelDownloadProgress } from '../inference/model-download-progress.js';
 import { config } from '../runtime/config.js';
-import { isAmbiguousNotePathError, readNotes, search } from '../search/searcher.js';
+import { isAmbiguousNotePathError, readDocuments, search } from '../search/searcher.js';
 import {
   applyDbConfigDefaults,
   closeDb,
@@ -24,7 +25,8 @@ import {
   getStoredEmbeddingDim,
   getStoredModel,
 } from '../storage/db.js';
-import { statNoteSource } from '../vault/note-source.js';
+import { pdfCoverage } from '../storage/pdf-queries.js';
+import { createNoteSourceReader, statNoteSource } from '../vault/note-source.js';
 import { discoverConfig } from '../vault/vault-config.js';
 import {
   formatSnippetForTable,
@@ -38,7 +40,7 @@ import { ensureMcpServer, formatMcpInfo, getMcpStatus, stopMcpServer } from './m
 import { buildStatusPayload } from './status-payload.js';
 import { handleStdioLine } from './stdio-server.js';
 
-const execAsync = promisify(exec);
+const execAsync = promisify(execFile);
 
 /**
  * Read the package version from the nearest package.json above this module.
@@ -106,26 +108,59 @@ function truncateAtWord(text: string, maxLen: number): string {
   return (lastSpace > maxLen * 0.7 ? cut.slice(0, lastSpace) : cut) + '...';
 }
 
-async function openInObsidian(vaultPath: string, notePaths: string[]): Promise<void> {
-  const vaultName = path.basename(vaultPath);
-  const obsidianPath =
+function validLocation(n?: number) {
+  return n !== undefined && Number.isSafeInteger(n) && n > 0;
+}
+function targetState(result: { path: string; page?: number; annotation?: string; line?: number }) {
+  const annotation =
+    result.annotation && /^[1-9]\d{0,9}R(?:[1-9]\d{0,4})?$/.test(result.annotation)
+      ? '&annotation=' + result.annotation
+      : '';
+  return isPdf(result.path)
+    ? "{subpath:'#page=" + result.page + annotation + "'}"
+    : '{line:' + ((result.line ?? 1) - 1) + '}';
+}
+async function openInObsidian(
+  vaultPath: string,
+  results: { path: string; page?: number; annotation?: string; line?: number }[],
+): Promise<void> {
+  const vault = 'vault=' + path.basename(vaultPath);
+  const executable =
     process.platform === 'darwin'
       ? '/Applications/Obsidian.app/Contents/MacOS/obsidian'
       : 'obsidian';
-
-  for (const notePath of notePaths) {
-    if (!notePath) continue;
-    const normalizedPath = notePath.normalize('NFC');
-    const escapedPath = normalizedPath.replace(/"/g, '\\"');
-    const cmd = `"${obsidianPath}" open "vault=${vaultName}" "path=${escapedPath}" newtab`;
-
+  for (const result of results) {
+    const file = result.path.normalize('NFC');
+    if (!file) continue;
+    const page = result.page;
+    if ((validLocation(page) && isPdf(file)) || (validLocation(result.line) && !isPdf(file))) {
+      const state = targetState(result);
+      // The CLI's open command treats #page= as part of the filename. Only
+      // base64 data enters the fixed script; vault names travel as argv.
+      const encoded = Buffer.from(file).toString('base64');
+      const code = `(async()=>{const f=app.vault.getFileByPath(new TextDecoder().decode(Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))));if(!f)throw Error('Missing document');await app.workspace.getLeaf('tab').openFile(f,{eState:${state}});return 'ohs-opened'})()`;
+      try {
+        const { stdout } = await execAsync(executable, [vault, 'eval', 'code=' + code], {
+          timeout: 10000,
+        });
+        if (/^(?:=> )?ohs-opened\s*$/m.test(stdout)) continue;
+      } catch {
+        // Older hosts can still open the file through the normal command.
+      }
+      if (!page) console.error('Line navigation unavailable. Opening the note.');
+      else console.error(`Page navigation unavailable. Open [[${file}#page=${page}]]`);
+    }
     try {
-      await execAsync(cmd);
-    } catch (err) {
+      const { stdout } = await execAsync(executable, [vault, 'open', 'path=' + file, 'newtab'], {
+        timeout: 10000,
+      });
+      if (/^Error:/m.test(stdout)) throw new Error('Obsidian could not open this file');
+    } catch (error) {
       console.error(
-        `Failed to open ${notePath}:`,
-        err instanceof Error ? err.message : String(err),
+        `Failed to open ${file}:`,
+        error instanceof Error ? error.message : String(error),
       );
+      process.exitCode = 1;
     }
   }
 }
@@ -133,6 +168,8 @@ async function openInObsidian(vaultPath: string, notePaths: string[]): Promise<v
 interface SearchOpts {
   path?: string;
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
+  ext?: 'md' | 'pdf';
+  within?: string;
   scope: string[];
   folder: string[];
   limit?: string;
@@ -175,17 +212,23 @@ async function reindexFailedNotes(): Promise<void> {
   }
 
   const noun = paths.length === 1 ? 'note' : 'notes';
-  process.stderr.write(`Repairing ${String(paths.length)} ${noun} with indexing errors...\n`);
-
-  const isTTY = process.stderr.isTTY === true;
+  const header = `Repairing ${String(paths.length)} ${noun} with indexing errors...`;
+  const progress = process.stderr.isTTY ? createIndexProgress(paths.length, header) : undefined;
+  if (!progress) process.stderr.write(header + '\n');
   const startTime = Date.now();
-  const result = await cliIndexer.reindexFiles(paths, (processed, total) => {
-    if (isTTY) process.stderr.write(`\r\x1b[2K${renderProgressLine(processed, total, '')}`);
-    else
-      process.stderr.write(`${processed}/${total} (${Math.round((processed / total) * 100)}%)\n`);
-  });
+  const result = await cliIndexer
+    .reindexFiles(
+      paths,
+      progress?.update ??
+        ((processed, total) => {
+          process.stderr.write(
+            `${processed}/${total} (${Math.round((processed / total) * 100)}%)\n`,
+          );
+        }),
+      progress?.trackFile,
+    )
+    .finally(() => progress?.finish());
   const failures = result.errors;
-  if (isTTY) process.stderr.write('\n');
 
   const remaining = getNotesNeedingRepair();
   const repaired = paths.length - remaining.length;
@@ -203,7 +246,7 @@ async function reindexFailedNotes(): Promise<void> {
   // A note can index cleanly and still hold a rejected chunk, so the two lists differ.
   for (const relPath of remaining) {
     if (!failures.some((failure) => failure.path === relPath)) {
-      process.stderr.write(`  ${relPath}: still rejected by the embedding provider\n`);
+      process.stderr.write(`  ${relPath}: still has unreadable pages or rejected embeddings\n`);
     }
   }
 }
@@ -320,12 +363,17 @@ function printSearchTable(
   });
 
   for (const r of results) {
+    const location = r.page
+      ? r.path + '#page=' + r.page + (r.annotation ? '&annotation=' + r.annotation : '')
+      : r.line
+        ? r.path + ':' + r.line
+        : r.path;
     const row = [];
     if (!filterOnlyMode) row.push(colorScore(r.score));
     row.push(
       hasSnippets
-        ? wrapPathForTable(r.path, layout.pathColumnWidth - 2)
-        : truncatePathMiddle(r.path, layout.pathColumnWidth - 2),
+        ? wrapPathForTable(location, layout.pathColumnWidth - 2)
+        : truncatePathMiddle(location, layout.pathColumnWidth - 2),
     );
     if (extended && hasSnippets) {
       row.push(
@@ -420,6 +468,8 @@ program
     '--path <path>',
     'Note path for semantic similarity search; with --related, traverses links/backlinks',
   )
+  .option('--within <file>', 'Rank passages in one exact vault-relative Markdown or PDF path')
+  .option('--ext <format>', 'Restrict results to md or pdf')
   .option(
     '--scope <scope>',
     'Limit to subfolder(s). Repeatable; prefix with "-" to exclude',
@@ -484,7 +534,12 @@ program
     const frontmatterFilters = [...opts.frontmatter, ...opts.prop];
     const scopeFilters = [...opts.scope, ...opts.folder];
     const hasFilters =
-      frontmatterFilters.length > 0 || opts.tag.length > 0 || scopeFilters.length > 0;
+      frontmatterFilters.length > 0 ||
+      opts.tag.length > 0 ||
+      scopeFilters.length > 0 ||
+      opts.ext !== undefined;
+    if (opts.ext !== undefined && opts.ext !== 'md' && opts.ext !== 'pdf')
+      failCliValidation(new Error('Expected --ext md or pdf'));
     if (!effectiveInput && !hasFilters) {
       program.help();
       return;
@@ -527,6 +582,8 @@ program
     try {
       results = await search(effectiveInput ?? '', {
         mode: opts.mode,
+        within: opts.within,
+        ext: opts.ext,
         scope: scopeFilters.length > 0 ? scopeFilters : undefined,
         limit: parsedLimit,
         threshold,
@@ -560,8 +617,9 @@ program
     }
 
     if (opts.onlyAbsolutePaths) {
+      const reader = createNoteSourceReader(config.vaultPath);
       for (const r of results) {
-        console.log(path.join(config.vaultPath, r.path));
+        console.log(reader.physicalPath(r.path) ?? path.join(config.vaultPath, r.path));
       }
       return;
     }
@@ -574,10 +632,7 @@ program
     if (opts.related) {
       printRelatedTable(results, opts.extended ?? false);
       if (opts.open) {
-        await openInObsidian(
-          config.vaultPath,
-          results.map((r) => r.path),
-        );
+        await openInObsidian(config.vaultPath, results);
       }
       return;
     }
@@ -585,10 +640,7 @@ program
     printSearchTable(results, opts.extended ?? false, isFilterOnlyMode);
 
     if (opts.open) {
-      await openInObsidian(
-        config.vaultPath,
-        results.map((r) => r.path),
-      );
+      await openInObsidian(config.vaultPath, results);
     }
   });
 
@@ -626,6 +678,10 @@ program
       const result = await cliIndexer.reindex({ path: filePath, force: opts.force });
       if (filePath) console.log(JSON.stringify(result, null, 2));
       if (result.errors.length > 0) process.exitCode = 1;
+      if (pdfCoverage().pdf?.partial?.length)
+        process.stderr.write(
+          'PDF coverage is partial. See ohs status and retry with ohs reindex --errors.\n',
+        );
     } finally {
       await cliIndexer.close();
       closeDb();
@@ -683,6 +739,8 @@ function readRaw(paths: string[]): void {
       continue;
     }
     statNoteSource(config.vaultPath, fullPath);
+    if (isPdf(fullPath))
+      throw new Error('Binary PDF output is disabled. Use ohs read with --page instead.');
     const raw = readFileSync(fullPath, 'utf-8');
     process.stdout.write(raw);
     if (!raw.endsWith('\n')) process.stdout.write('\n');
@@ -693,13 +751,20 @@ program
   .command('read <paths...>')
   .description('Read note(s) by vault-relative path and print enriched content')
   .option('--snippet-length <n>', 'Max characters of content per note')
+  .option('--page <n>', 'Physical PDF page, starting at 1 (default 1)')
   .option('--no-related', 'Skip links and backlinks lookup')
   .option('--json', 'Output as JSON')
   .option('--raw', 'Output raw file content from vault (with frontmatter, no DB lookup)')
   .action(
     async (
       paths: string[],
-      opts: { snippetLength?: string; related: boolean; json?: boolean; raw?: boolean },
+      opts: {
+        page?: string;
+        snippetLength?: string;
+        related: boolean;
+        json?: boolean;
+        raw?: boolean;
+      },
     ) => {
       if (opts.raw) {
         readRaw(paths);
@@ -718,7 +783,11 @@ program
 
       await init();
 
-      const results = readNotes(paths, {
+      const results = await readDocuments(paths, {
+        page:
+          opts.page === undefined
+            ? undefined
+            : parseCliIntegerOption('--page', opts.page, { min: 1 }),
         snippetLength,
         related: opts.related,
       });
@@ -821,7 +890,7 @@ const serveCommand = program
         // correctly regardless of arrival order.
         void handleStdioLine(
           line,
-          search,
+          (query, options) => search(query, { ...options, pdf: options?.pdf === true }),
           (s) => process.stdout.write(s + '\n'),
           async () => {
             const contextLength = await getIndexContextLength();

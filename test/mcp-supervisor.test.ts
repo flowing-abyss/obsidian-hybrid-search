@@ -416,27 +416,29 @@ If this is a different vault/server, choose an explicit port:
     }
   });
 
-  it('keeps matching identity state in status checks', async () => {
+  it('keeps a busy older server available for an explicit restart', async () => {
     tempDir = mkdtempSync(path.join(tmpdir(), 'ohs-mcp-supervisor-test-'));
     vaultDir = mkdtempSync(path.join(tmpdir(), 'ohs-mcp-supervisor-vault-'));
     process.env.XDG_CACHE_HOME = tempDir;
     process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 
     const server = http.createServer((req, res) => {
-      if (req.url === '/health') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            name: 'obsidian-hybrid-search',
-            transport: 'streamable-http',
-            vaultPath: vaultDir,
-          }),
-        );
-        return;
-      }
-      res.writeHead(404);
-      res.end();
+      setTimeout(() => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              name: 'obsidian-hybrid-search',
+              transport: 'streamable-http',
+              vaultPath: vaultDir,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      }, 650);
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -463,6 +465,12 @@ If this is a different vault/server, choose an explicit port:
       writeMcpState(state);
 
       assert.deepEqual(await getMcpStatus(), state);
+      // A server from before document search may be busy indexing during an upgrade.
+      await assert.rejects(
+        ensureMcpServer({ host: state.host, port: state.port }),
+        /ohs serve stop/,
+      );
+      assert.deepEqual(readMcpState(), state);
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => {

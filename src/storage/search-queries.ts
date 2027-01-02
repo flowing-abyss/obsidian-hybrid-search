@@ -177,6 +177,8 @@ const VEC_MAX_K = 4096;
 type VectorHit = { chunk_id: number; distance: number; note_id: number; chunk_index: number };
 
 type VectorMetadata = FragmentRow & {
+  page: number | null;
+  region: string | null;
   char_start: number | null;
   char_end: number | null;
   title: string;
@@ -326,12 +328,22 @@ export function createVectorReader(
       }
       if (eligibleCount === best.length) return best;
       // A concentrated book can fill even the largest vec0 window. Retry
-      // once without certified documents, preserving all other predicates.
-      if (ids.length && eligibleCount > limit && limit < VEC_MAX_K && retryWorthwhile(ids)) {
+      // twice without certified documents, preserving all other predicates.
+      for (
+        let attempt = 0;
+        attempt < 2 &&
+        ids.length &&
+        eligibleCount > limit &&
+        limit < VEC_MAX_K &&
+        retryWorthwhile(ids);
+        attempt++
+      ) {
         const retry = windows([query], k, ids)[0]!;
         const more = certified(retry, k, limit - best.length);
         best.push(...more);
         if (retry.length < k || best.length === limit) return best;
+        if (!more.length) break;
+        ids.push(...more.map((r) => r.note_id));
       }
       return best.concat(
         exact(
@@ -365,7 +377,7 @@ export function createVectorReader(
     const metadata = prepareRead(
       db,
       `
-      SELECT c.start, c.end, c.heading_ranges, c.heading_path, c.char_start, c.char_end,
+      SELECT c.start, c.end,c.page,c.region, c.heading_ranges, c.heading_path, c.char_start, c.char_end,
              n.path, n.title, n.tags, n.aliases
       FROM chunks c JOIN notes n ON n.id = c.note_id WHERE c.id = ?
     `,

@@ -13,10 +13,12 @@ import {
   clearIndexFailures,
   getActiveContentPolicySignature,
   getStoredEmbeddingDim,
+  getStoredIgnorePatterns,
   getStoredModel,
   IndexInitializationBusyError,
   initVecTable,
   openDb,
+  readIndexOwner,
   recordIndexFailure,
   repairIndexIntegrity,
   saveConfigMeta,
@@ -41,7 +43,6 @@ import {
   indexFileWithRecovery,
   indexVaultSync,
   populateMissingLinks,
-  populateMissingMarkdownReferences,
   startBackgroundIndexing,
   startWatcher,
   type IndexResult,
@@ -115,7 +116,6 @@ async function initializeOwner(run: IndexRunContext): Promise<number> {
     apiModel: config.apiModel,
   });
   await populateMissingLinks(run);
-  await populateMissingMarkdownReferences(run);
   clearIndexFailures(run.lease, '', 'initialize');
   return chunkPolicy.chunkTokens;
 }
@@ -127,12 +127,14 @@ export interface IndexService {
   reindexFiles(
     paths: string[],
     onProgress?: (processed: number, total: number) => void,
+    trackFile?: IndexRunContext['trackFile'],
   ): Promise<IndexResult>;
 }
 
 export function createIndexService(): IndexService {
   let watcher: WatcherHandle | undefined;
   let started = false;
+  let startupIgnorePatterns: string | undefined;
   let closed = false;
   let unreapedFilter: ContentFilter | undefined;
   const raw = config.contentIgnorePatternsRaw;
@@ -156,6 +158,14 @@ export function createIndexService(): IndexService {
     owner: OwnerRunContext,
     work: (run: IndexRunContext, fail: (operation: string, error: unknown) => void) => Promise<T>,
   ): Promise<T> {
+    if (started) {
+      // Only a new service on an idle index can apply its startup override.
+      // A returning owner must use the rules published while it was waiting.
+      const published = getStoredIgnorePatterns();
+      if (published !== undefined && published !== startupIgnorePatterns)
+        process.env.OBSIDIAN_IGNORE_PATTERNS = published;
+      startupIgnorePatterns = undefined;
+    }
     if (unreapedFilter) {
       await unreapedFilter.close();
       unreapedFilter = undefined;
@@ -310,6 +320,9 @@ export function createIndexService(): IndexService {
       if (closed) throw new Error('Indexing service is closed');
       if (started) return;
       started = true;
+      const owner = readIndexOwner();
+      if (!owner.token || owner.expiresAt <= Date.now())
+        startupIgnorePatterns = getStoredIgnorePatterns();
       if (!configurationError && getActiveContentPolicySignature() !== desired) {
         // Only a newly started service can request an automatic policy change.
         // Followers that later acquire ownership must accept the published policy.
@@ -332,9 +345,10 @@ export function createIndexService(): IndexService {
         unreapedFilter = undefined;
       }
     },
-    reindexFiles(paths, onProgress) {
+    reindexFiles(paths, onProgress, trackFile) {
       return runExplicitIndex(async (run) => {
         const contextLength = await prepareContentOwner(run, true);
+        run.trackFile = trackFile;
         const result: IndexResult = { indexed: 0, skipped: 0, errors: [] };
         reportIndexProgress(run, paths.length, 0);
         for (const [index, notePath] of paths.entries()) {

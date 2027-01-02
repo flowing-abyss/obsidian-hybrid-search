@@ -1,15 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import {
-  buildMatchText,
-  buildMatchTextFromMarkedSnippet,
-  stripSnippetMarkers,
-} from '../content/chunker.js';
+import { buildMatchTextFromMarkedSnippet, stripSnippetMarkers } from '../content/chunker.js';
 import {
   extractMarkdownReferenceOccurrences,
   resolveMarkdownNoteLinks,
 } from '../content/markdown-references.js';
 import { extractMarkdownNote, wikilinkOccurrences } from '../content/note-extractor.js';
+import { isPdf } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
 import {
@@ -43,6 +40,8 @@ import {
   withDocumentReads,
 } from '../storage/document-text.js';
 import { getIndexVersion } from '../storage/index-state.js';
+import { densePages } from '../storage/passages.js';
+import { hasIndexedPdf } from '../storage/pdf-queries.js';
 import {
   assertSearchStorageReady,
   createFuzzyTitleReader,
@@ -60,6 +59,9 @@ import {
 } from '../storage/search-queries.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
 import { lexicalQuery } from './lexical-query.js';
+import { lexicalPassage, semanticMatch } from './markdown-passage.js';
+import { searchPassages } from './passages.js';
+import { readPdf, resolveEvidence } from './pdf.js';
 import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
 
 interface NoteReadResult {
@@ -104,9 +106,15 @@ interface MatchAnchor {
   matchText: string; // first ~80 stripped chars of chunk body for DOM block lookup
   charStart: number | null; // null if chunk indexed before this migration
   charEnd: number | null;
+  /** Specific UTF-16 point within the body-relative chunk, when known. */
+  matchStart?: number;
 }
 
 export interface SearchResult {
+  line?: number;
+  annotation?: string;
+  page?: number;
+  pages?: number[];
   path: string;
   title: string;
   tags: string[];
@@ -131,7 +139,30 @@ export interface SearchResult {
   primaryAnchorIndex?: number;
 }
 
+function documentFilter(options: SearchOptions, mode?: 'filter-only') {
+  const predicate = buildFilterPredicate(options, mode);
+  const clauses = [];
+  if (options.pdf === false && hasIndexedPdf()) clauses.push("lower(substr(n.path,-4)) <> '.pdf'");
+  if (options.ext)
+    clauses.push(
+      options.ext === 'md'
+        ? "lower(substr(n.path,-3)) = '.md'"
+        : "lower(substr(n.path,-4)) = '.pdf'",
+    );
+  if (!clauses.length) return predicate;
+  const clause = clauses.join(' AND ');
+  return {
+    ...predicate,
+    isEmpty: false,
+    sql: predicate.sql ? predicate.sql + ' AND ' + clause : clause,
+  };
+}
+
 export interface SearchOptions {
+  /** Legacy IPC clients can only render Markdown. Filter before taking top K. */
+  pdf?: boolean;
+  within?: string;
+  ext?: 'md' | 'pdf';
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
   scope?: string | string[];
   limit?: number;
@@ -158,6 +189,11 @@ export interface SearchOptions {
 }
 
 interface RawResult {
+  annotation?: string;
+  page?: number;
+  pages?: number[];
+  vectorPage?: { page: number; start: number; end: number };
+  pdfQuery?: { expression: string; verbatim: boolean };
   loadVector?: (result: RawResult) => void;
   previewVector?: { load: (result: RawResult) => void; last: boolean };
   loadLexical?: (result: RawResult) => void;
@@ -209,7 +245,14 @@ function toSearchResult(r: RawResult): SearchResult {
   if (r.scores.semantic != null) matchedBy.push('semantic');
   if (r.scores.bm25 != null) matchedBy.push('bm25');
   if (r.scores.fuzzy_title != null) matchedBy.push('title');
-  const { hit: _hit, chunkText: _chunkText, location: _location, ...rest } = r;
+  const {
+    hit: _hit,
+    chunkText: _chunkText,
+    location: _location,
+    vectorPage: _vectorPage,
+    pdfQuery: _pdfQuery,
+    ...rest
+  } = r;
   return {
     ...rest,
     tags,
@@ -280,6 +323,7 @@ export function searchBm25(
   buildAnchors = false,
   predicate?: FilterPredicate,
   defer: boolean | 'hybrid' = false,
+  phrase?: string,
 ): RawResult[] {
   const readRows = prepareBm25Rows(
     limit,
@@ -295,7 +339,8 @@ export function searchBm25(
     // relevant documents whenever a single query word (e.g. "between", "organize")
     // was absent from the document—even if that document was the best conceptual
     // match for every other term in the query.
-    const rows = readRows(lexicalQuery(query, defer === 'hybrid'));
+    const expression = phrase ?? lexicalQuery(query, defer === 'hybrid');
+    const rows = readRows(expression);
 
     const results: RawResult[] = rows.map((row) => {
       const score = Math.abs(row.rank) / (1 + Math.abs(row.rank));
@@ -310,6 +355,10 @@ export function searchBm25(
         loadLexical: (result) => {
           // A zero semantic score can still supply the last preview when
           // only an earlier reformulation matched the lexical index.
+          if (isPdf(row.path)) {
+            result.pdfQuery = { expression, verbatim: phrase !== undefined };
+            return;
+          }
           const keepVector = result.scores.semantic || result.previewVector?.last;
           if ((!snippetLength || keepVector) && !buildAnchors) return;
           const { snippet, location, offset } = row.render();
@@ -321,9 +370,9 @@ export function searchBm25(
             offset >= 0 || (snippet && !snippet.includes(SNIPPET_MARK_START))
               ? snippetChunk(row.path, offset >= 0 ? offset : snippet.search(/\S/))
               : undefined;
-          if (!keepVector) {
+          if (!keepVector || buildAnchors) {
             const heading = snippetLength ? snippetHeading(data?.headingPath, clean) : '';
-            result.snippet = heading + clean;
+            if (!keepVector) result.snippet = heading + clean;
             // Keep the full original input for the reranker. The display cap is
             // applied only after ranking and must not hide a late match.
             const end = snippet.indexOf(SNIPPET_MARK_END);
@@ -377,6 +426,21 @@ function loadMatch(result: RawResult, reranking = false) {
   delete result.previewVector;
   delete result.loadVector;
   delete result.loadLexical;
+}
+
+async function loadPdfMatches(results: RawResult[], preview = true) {
+  for (const raw of results) {
+    if (!isPdf(raw.path)) continue;
+    loadMatch(raw);
+    try {
+      await resolveEvidence(raw, preview);
+    } catch (error) {
+      reportFallback(
+        'PDF preview unavailable. Check the original file and reindex. ' +
+          (error instanceof Error ? error.message : ''),
+      );
+    }
+  }
 }
 
 function buildTrigramOrQuery(text: string): string {
@@ -543,6 +607,42 @@ function capSnippet(text: string, limit: number, hit: RawResult['hit']): string 
   return text.slice(0, text.codePointAt(limit - 1)! > 0xffff ? limit - 1 : limit);
 }
 
+// Run only after final ranking. The reranker still sees the original chunk
+// and FTS snippet, independent of the client's requested display window.
+function focusMarkdownPassage(result: RawResult, limit: number) {
+  const { hit, semanticAnchor, bm25Anchor } = result;
+  if (!hit || !bm25Anchor || hit.offset < 0) return;
+  delete result.hit;
+  const passage = lexicalPassage(result.path, hit.offset, hit.end - hit.start, limit);
+  if (!passage) return;
+  const { matchStart } = passage.line;
+  if (bm25Anchor.charEnd != null && matchStart >= bm25Anchor.charEnd) {
+    bm25Anchor.charStart = passage.line.charStart;
+    bm25Anchor.charEnd = passage.line.charEnd;
+  }
+  bm25Anchor.matchStart = matchStart;
+  bm25Anchor.matchText = passage.matchText || bm25Anchor.matchText;
+  if (semanticAnchor) {
+    if (
+      semanticAnchor.charStart == null ||
+      semanticAnchor.charEnd == null ||
+      matchStart < semanticAnchor.charStart ||
+      matchStart >= semanticAnchor.charEnd
+    )
+      return;
+    semanticAnchor.matchStart = matchStart;
+    semanticAnchor.matchText = bm25Anchor.matchText;
+  }
+  const heading = snippetHeading(
+    (semanticAnchor ?? bm25Anchor).headingPath,
+    passage.snippet.replaceAll('\r\n', '\n'),
+  );
+  result.snippet =
+    heading.length + passage.snippet.length <= limit && heading.trim() !== passage.snippet
+      ? heading + passage.snippet
+      : passage.snippet;
+}
+
 function snippetChunk(path: string, offset: number) {
   const row = readSnippetChunk(path, offset);
   if (!row || 'headingPath' in row) return row;
@@ -573,6 +673,7 @@ function getHeadingPathFromContent(before: string): string | null {
  * @param excludeLinkedFrom when set, omits that note and everything it links to —
  *   the "already known" set for a similarity lookup.
  */
+const passageQueries = new WeakMap<RawResult, Float32Array>();
 function searchVector(
   queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
@@ -606,6 +707,12 @@ function searchVector(
           score: similarity,
           scores: { semantic: similarity },
           loadVector: (result: RawResult) => {
+            if (row.page && isPdf(row.path)) {
+              if (queryEmbedding instanceof Float32Array)
+                passageQueries.set(result, queryEmbedding);
+              result.vectorPage = { page: row.page, start: row.start, end: row.end };
+              return;
+            }
             const fragment = readFragment(row);
             if (!fragment) return;
             result.snippet = formatChunkSnippet(
@@ -617,7 +724,7 @@ function searchVector(
             result.semanticAnchor = {
               kind: 'semantic',
               headingPath: fragment.heading,
-              matchText: buildMatchText(fragment.text),
+              ...semanticMatch(row.path, row.start, fragment.text),
               charStart: row.char_start ?? null,
               charEnd: row.char_end ?? null,
             };
@@ -691,12 +798,36 @@ function lexicalWeight(vectors: RawResult[]) {
   return Math.max(0.25, Math.min(0.6, 1 - 8 * spread));
 }
 
+// A short personal quote may rank behind books containing each word
+// hundreds of times. Give a unique consecutive phrase its own vote.
+function uniquePhrase(
+  query: string,
+  lexical: RawResult[],
+  length: number,
+  anchors: boolean,
+  predicate?: FilterPredicate,
+) {
+  const words = query.normalize('NFC').match(/[\p{L}\p{N}]+/gu);
+  if (!words || words.length > 32) return [];
+  // One exact reference can be the only occurrence in a personal library.
+  // Never apply the literal vote to a short or ambiguous prefix.
+  if (
+    words.length < 3 &&
+    !(lexical.length === 1 && isPdf(lexical[0]!.path) && words.join('').length >= 5)
+  )
+    return [];
+  const phrase = '"' + words.join(' ') + '"';
+  const rows = searchBm25(query, 2, length, anchors, predicate, 'hybrid', phrase);
+  return rows.length === 1 ? rows : [];
+}
+
 function fuseHybrid(
   query: string,
   vectors: RawResult[],
   lexical: RawResult[],
   titles: RawResult[],
   compact: boolean,
+  literal: RawResult[],
 ) {
   const name = query.trim().normalize('NFD').toLowerCase();
   const exact = new Map<string, RawResult>();
@@ -720,9 +851,15 @@ function fuseHybrid(
   // With k=60, incidental trigram agreement can overturn a joint #1.
   // Steeper decay keeps both top ranks meaningful in a 20-document pool.
   return rrfFusion(
-    [vectors, lexical, [...exact.values()], partial.filter((r) => !exact.has(r.path))],
+    [
+      vectors,
+      lexical,
+      [...exact.values()],
+      partial.filter((r) => !exact.has(r.path)),
+      exact.size ? [] : literal,
+    ],
     2,
-    [1, lexicalWeight(vectors), 2, 0.15],
+    [1, lexicalWeight(vectors), 2, 0.15, 1.5],
   );
 }
 
@@ -1090,7 +1227,8 @@ function cacheKey(input: string, options: SearchOptions): string {
   // Include reranker model so that changing RERANKER_MODEL invalidates the cache
   const rerankStr = options.rerank ? config.rerankerModel : '';
   const queriesStr = options.queries && options.queries.length > 1 ? options.queries.join('|') : '';
-  const anchorsStr = options.anchors ? 'a' : '';
+  const anchorsStr =
+    (options.ext ?? '') + (options.anchors ? 'a' : '') + (options.pdf === false ? 'm' : '');
   // Two-component version:
   //   getDbVersion() — shared via SQLite settings; any process that modifies the DB
   //                    bumps it, invalidating caches in all other processes.
@@ -1117,6 +1255,22 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   const noLimit = limit === 0;
   const snippetLength = options.snippetLength ?? 300;
 
+  if (options.within !== undefined) {
+    const hits = await searchPassages(input, options, documentFilter(options), embedQuery);
+    const file = hits[0]?.path;
+    if (
+      file &&
+      readDependencies()?.get(file) !== createNoteSourceReader(config.vaultPath).fingerprint(file)
+    )
+      throw new Error('Document changed. Run ohs reindex.');
+    return hits.map((hit, index) => {
+      const result = toSearchResult(hit);
+      result.snippet = capSnippet(hit.snippet, snippetLength, hit.hit);
+      result.rank = index + 1;
+      return result;
+    });
+  }
+
   // Path-based lookup when --path is given explicitly, OR when related mode is
   // requested and the input looks like a note path (allows the shorthand
   // `search('note.md', { related: true })` used in tests and the MCP server).
@@ -1125,7 +1279,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   // causing `ohs "some/path.md"` and `ohss "some/path.md"` to return identical results.
   const isPathLookup =
     options.notePath !== undefined ||
-    (options.related === true && (input.includes('/') || input.endsWith('.md')));
+    (options.related === true && (input.includes('/') || input.endsWith('.md') || isPdf(input)));
   let resolvedPath = options.notePath ?? input;
   if (isPathLookup) {
     const resolution = resolveNotePath(resolvedPath);
@@ -1147,10 +1301,12 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     const fmStr = Array.isArray(options.frontmatter)
       ? options.frontmatter.join(',')
       : (options.frontmatter ?? '');
-    const key = `related\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
+    const key = `related${options.ext ?? ''}${options.pdf === false ? 'm' : ''}\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
     const cached = cachedResults(key);
     if (cached) return cached;
     let related = searchRelated(resolvedPath, maxDepth, direction, snippetLength, linkType);
+    if (options.ext) related = related.filter((r) => isPdf(r.path) === (options.ext === 'pdf'));
+    if (options.pdf === false) related = related.filter((r) => !isPdf(r.path));
     // Apply scope, tag, and frontmatter filters (related bypasses the normal pipeline)
     if (hasFilterValue(options.scope)) {
       related = related.filter((r) => matchesScopeFilter(r.path, options.scope!));
@@ -1170,7 +1326,8 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
       related = related.filter((result) => allowedPaths.has(result.path));
     }
     const fallbackSnippets = getSnippetFallbacks(
-      related.filter((r) => !r.snippet).map((r) => r.path),
+      // Only a verified PDF page may supply a PDF excerpt. Keep link context from the referring note.
+      related.filter((r) => !r.snippet && !isPdf(r.path)).map((r) => r.path),
       snippetLength,
     );
     // A longer excerpt from the destination would hide the actual source link.
@@ -1191,9 +1348,9 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   if (
     !input &&
     !isPathLookup &&
-    [options.frontmatter, options.tag, options.scope].some(hasFilterValue)
+    [options.frontmatter, options.tag, options.scope, options.ext].some(hasFilterValue)
   ) {
-    const predicate = buildFilterPredicate(options, 'filter-only');
+    const predicate = documentFilter(options, 'filter-only');
     // Keep literal commas distinct from separators between multiple filter values.
     const key = JSON.stringify([
       'catalog',
@@ -1251,7 +1408,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   // Built ONCE and threaded into every retrieval arm, so the filter narrows the pool
   // the query itself scans instead of trimming an already-truncated result list. A
   // narrow filter used to return nothing at a small limit for exactly that reason.
-  const predicate = buildFilterPredicate(options);
+  const predicate = documentFilter(options);
 
   if (isPathLookup) {
     results = await searchSimilar(resolvedPath, retrievalLimit, predicate);
@@ -1299,24 +1456,45 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     );
   }
 
+  let selected = applyThreshold(results, threshold);
+  if (!noLimit) selected = selected.slice(0, limit);
+  if (selected.some((r) => isPdf(r.path))) await loadPdfMatches(selected, snippetLength > 0);
+  // Preserve the best evidence and lexical alternatives. Limit exact
+  // follow-up to the leading two documents, never the whole candidate pool.
+  for (const hit of selected.slice(0, 2)) {
+    const vector = passageQueries.get(hit);
+    if (!vector || !hit.page || !snippetLength || !hit.vectorPage) continue;
+    const pages = new Set([hit.page, ...(hit.pages ?? [])]);
+    for (const page of densePages(hit.path, vector)) {
+      pages.add(page);
+      if (pages.size === 5) break;
+    }
+    if (pages.size > 1) hit.pages = [...pages].slice(1);
+  }
+  if (selected.some((hit) => hit.annotation)) {
+    for (const hit of selected) if (hit.annotation) hit.score = Math.min(1, hit.score * 1.03);
+    selected.sort((a, b) => b.score - a.score);
+  }
   const { filteredResults, final } = measureSearchStageSync('filterAndFormat', () => {
     // Scope, tag and frontmatter are pushed into every retrieval arm as a SQL
     // predicate, so there is nothing left for them to trim here. applyThreshold
     // STAYS: it is a score cutoff, cannot be expressed as a predicate over `notes`,
     // and deleting it silently turns --threshold into a no-op. It must keep running
     // BEFORE the final slice, or a below-threshold result would consume a slot.
-    let filteredResults = applyThreshold(results, threshold);
-    if (!noLimit) filteredResults = filteredResults.slice(0, limit);
+    const filteredResults = selected;
 
     const missing: string[] = [];
     for (const raw of filteredResults) {
       loadMatch(raw);
+      if (isPdf(raw.path)) continue;
+      if (options.anchors) focusMarkdownPassage(raw, snippetLength);
       for (const anchor of [raw.semanticAnchor, raw.bm25Anchor]) {
         if (!anchor) continue;
         anchor.matchText = detached(anchor.matchText);
         if (anchor.headingPath) anchor.headingPath = detached(anchor.headingPath);
       }
       const needsOpening =
+        !(options.anchors && (raw.semanticAnchor || raw.bm25Anchor)) &&
         raw.snippet.length < snippetLength &&
         (!raw.hit || raw.hit.offset + raw.hit.end - raw.hit.start <= snippetLength);
       const large = takeLargeDocument(raw.path);
@@ -1379,6 +1557,26 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     }
   }
 
+  // Another PDF or the reranker can take long enough for an earlier
+  // source to change before the watcher publishes its next generation.
+  const sources = readDependencies();
+  if (sources?.size) {
+    const reader = createNoteSourceReader(config.vaultPath);
+    for (const result of final) {
+      if (!result.page) continue;
+      const fingerprint = sources.get(result.path);
+      try {
+        if (fingerprint && reader.fingerprint(result.path) === fingerprint) continue;
+      } catch {
+        // A removed directory or unsafe replacement also invalidates the page.
+      }
+      sources.set(result.path, '');
+      delete result.annotation;
+      delete result.page;
+      delete result.pages;
+      result.snippet = '';
+    }
+  }
   cacheResults(key, final);
   return final;
 }
@@ -1391,7 +1589,9 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
 function fetchMissingChunkTexts(candidates: RawResult[]): void {
   const missingPaths = Array.from(
     new Set(
-      candidates.filter((candidate) => !candidate.chunkText).map((candidate) => candidate.path),
+      candidates
+        .filter((candidate) => !candidate.chunkText && !isPdf(candidate.path))
+        .map((candidate) => candidate.path),
     ),
   );
   if (missingPaths.length === 0) return;
@@ -1421,6 +1621,7 @@ async function applyRerank(
   try {
     const candidates = results.slice(0, candidateLimit);
     for (const candidate of candidates) loadMatch(candidate, true);
+    if (candidates.some((r) => isPdf(r.path))) await loadPdfMatches(candidates);
     fetchMissingChunkTexts(candidates); // sync — better-sqlite3 has no async API
     const rerankScores = await reranker.scoreAll(
       query,
@@ -1541,8 +1742,12 @@ async function searchByQuery(
   const fuzzyResults = measureSearchStageSync('fuzzyTitle', () =>
     searchFuzzyTitle(query, candidateLimit, predicate, compact),
   );
+  const literal =
+    compact && bm25Results.length && hasIndexedPdf()
+      ? uniquePhrase(query, bm25Results, snippetLength, buildAnchors, predicate)
+      : [];
   let results = measureSearchStageSync('rrfFusion', () =>
-    fuseHybrid(query, vectorResults, bm25Results, fuzzyResults, compact),
+    fuseHybrid(query, vectorResults, bm25Results, fuzzyResults, compact, literal),
   );
 
   // Populate scores.hybrid for hybrid mode — always, regardless of rerank flag
@@ -1687,5 +1892,42 @@ export function readNotes(
     });
   }
 
+  return results;
+}
+
+/** Keep the synchronous Markdown reader compatible. PDF reads are explicit,
+ * page-bounded and may have to start a local OCR process. */
+export async function readDocuments(
+  paths: string[],
+  options: { page?: number; snippetLength?: number; related?: boolean } = {},
+) {
+  if (!paths.some(isPdf)) return readNotes(paths, options);
+  const results: (ReadResult & { page?: number })[] = [];
+  for (const input of paths) {
+    const path = normalizeNotePath(input);
+    const note = isPdf(path) ? getNoteByPath(path) : undefined;
+    if (!note) {
+      results.push(...readNotes([input], options));
+      continue;
+    }
+    const page = options.page ?? 1;
+    const content = await readPdf(path, page);
+    const links = options.related === false ? undefined : getLinksForPaths([path]);
+    const markdown = options.related === false ? undefined : getMarkdownLinksForPaths([path]);
+    results.push({
+      found: true,
+      path,
+      page,
+      title: note.title,
+      aliases: parseAliases(note.aliases),
+      tags: [],
+      content: capSnippet(content, Math.min(options.snippetLength ?? 2000, 16000), undefined),
+      links: links?.links.get(path) ?? [],
+      backlinks: links?.backlinks.get(path) ?? [],
+      markdownLinks: markdown?.links.get(path) ?? [],
+      markdownBacklinks: markdown?.backlinks.get(path) ?? [],
+      urls: [],
+    });
+  }
   return results;
 }
