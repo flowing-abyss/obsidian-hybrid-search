@@ -4,15 +4,16 @@ Fixtures provide reproducible vaults and golden sets for evaluating different se
 
 ## Available fixtures
 
-| Fixture                                      | Purpose                                                                            |
-| -------------------------------------------- | ---------------------------------------------------------------------------------- |
-| [Obsidian Help](obsidian-help/README.md)     | Product documentation with lexical, conceptual, multilingual, and syntax queries   |
-| [Evergreen Notes](evergreen-notes/README.md) | A dense public knowledge vault with related concepts and ambiguous note boundaries |
-| [LongMemEval-S](longmemeval-s/README.md)     | Large scoped retrieval over generated conversational memory                        |
+| Fixture                                         | Purpose                                                                            |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------- |
+| [Obsidian Help](obsidian-help/README.md)        | Product documentation with lexical, conceptual, multilingual, and syntax queries   |
+| [Evergreen Notes](evergreen-notes/README.md)    | A dense public knowledge vault with related concepts and ambiguous note boundaries |
+| [LongMemEval-S](longmemeval-s/README.md)        | Large scoped retrieval over generated conversational memory                        |
+| [Multilingual Markdown](multilingual/README.md) | Five local vaults with graded relevance, paired translations and index benchmarks  |
 
 ## Package structure
 
-Each fixture uses the same basic layout.
+Multilingual Markdown keeps its generated vaults and judgments under an ignored cache and uses `npm run eval:bench`. The other fixtures use this layout.
 
 ```text
 fixtures/<fixture-name>/

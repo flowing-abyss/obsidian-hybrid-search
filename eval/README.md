@@ -2,6 +2,8 @@
 
 The eval system runs a golden set of queries against an indexed vault and measures retrieval and ranking quality.
 
+For graded relevance, paired comparisons, multilingual retrieval and index cost, see the [Markdown benchmark](../fixtures/multilingual/README.md). Run `npm run eval:bench -- quick` for the first 20 working queries per set and language on full indexes. Its runner can reuse verified indexes and select individual modes. The commands below retain the original golden set format and hybrid evaluation.
+
 ## Quick start
 
 The default command uses the local embedding model, the Obsidian Help fixture, and `k=10`.

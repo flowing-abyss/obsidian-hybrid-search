@@ -1,0 +1,173 @@
+{
+  "manifests": {
+    "miracl": "9532b030cee5dfef7b7492c2d75c0fbbcfc38333f73945214ae40821eb23e8e2",
+    "miracl-100000": "f1aeab17e47ee346561c2d7803e4aa953e0bed43b623c58b62ca1e417beb5f83",
+    "miracl-50000": "cc8163fe692fe20a685171aa614570066c99492773908bea74c44466d28dd2ed",
+    "mldr": "a0f34e7656b1bd3292db583db69e5cbdcf311750ce61763630ebedae2df73fa2",
+    "scifact": "ab1194f2f66e878c2024946e5a6e5df1621c1a0582f28545d8aed5dab02249e5",
+    "xquad-en": "c6a7732531a4cc9d7bc7acbeeed6c9c54f74b776ba6ea8337944295bc77d3e06",
+    "xquad-ru": "c3c7d03849ed4f5bcf53cea2aa52a1cdc17e4ba15dd535147d8c5a6eaefc2f0b"
+  },
+  "outputs": {
+    "miracl": {
+      "control.json": "f453caa7769cdb758cdf8599f65ac1c99ae0ede71ec224f02859264e1b02bea1",
+      "dataset": "c737f4213c83003b01df4b4cf20fd114de5d6f2dfeadf73bfb4095b97ab6f274",
+      "documents.json": "8eadd369b8941dbc6627f9f3657483b782c17bc69a8b877975acbfa8b71efbc8",
+      "golden-set.json": "2d66ff12ee53591f10b3cd0c3ae7f2b24687dc903d3cac38fa6f4f36dc171b75"
+    },
+    "miracl-100000": {
+      "control.json": "f453caa7769cdb758cdf8599f65ac1c99ae0ede71ec224f02859264e1b02bea1",
+      "dataset": "872dfff76b94c7c642dbc6ef17760bbb6451334b84d2a85cc93ce65da8ae4c31",
+      "documents.json": "307269ada345be329831b6bca4628bb026165a6194b70c6b360c0764313da201",
+      "golden-set.json": "2d66ff12ee53591f10b3cd0c3ae7f2b24687dc903d3cac38fa6f4f36dc171b75"
+    },
+    "miracl-50000": {
+      "control.json": "f453caa7769cdb758cdf8599f65ac1c99ae0ede71ec224f02859264e1b02bea1",
+      "dataset": "bac0904e31c44efd4702c69a23dc9ec92767ecc797ef54022e22359d8cb8be44",
+      "documents.json": "2444d2a7d902dbe467886a967d81975da8ff95121a3471ee63ef22cc6fecf593",
+      "golden-set.json": "2d66ff12ee53591f10b3cd0c3ae7f2b24687dc903d3cac38fa6f4f36dc171b75"
+    },
+    "mldr": {
+      "control.json": "f40ec86e6fbe823f648af38dd2cba196bc89dfa722207a635d082c43b5bf827c",
+      "dataset": "3bc16fbb820d6bf958366ff5c67795c212532db5055bf8e7118e59ff7bd73bcc",
+      "documents.json": "86c863df03c86104f39d3d3631da4259af45676e6c5fab9adfc6c0b0eb41af01",
+      "golden-set.json": "2725c21636390c31e1cb07a0d2d3520c47fb532835f322713db09dc7b292ccc0"
+    },
+    "scifact": {
+      "control.json": "b27c4addef02a502912a12510de9006e8e11e8347a5be7e87ac34b5db9bafeb6",
+      "dataset": "c3a496bab8baa5a40aa9b0cda153a449f8860480d9ef13ddaa4cb56a4c8515e4",
+      "documents.json": "004fae1add0050e1d4dbe24d5c49f59b143d3c0f8888f4c67f244ed9600dda94",
+      "golden-set.json": "d3e0c24038d087d6e8a9d65b63913f833d700ea36074330de9666d6b5b48f7ac"
+    },
+    "xquad-en": {
+      "control.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "dataset": "2e31f9901842538f91cb09f989b1c1bf931642994558a5ba26e58f0cea55c6f3",
+      "documents.json": "2ac6248cb53d4e1a919d7ff17e0b28a17c088b10b85993b681524eab4d1d966a",
+      "golden-set.json": "4c59a892113aaf3ea74ecb9310f88aded3419141238c4cba33351c4ad15eaa71"
+    },
+    "xquad-ru": {
+      "control.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "dataset": "65576b6d91dd3820a6306e5a92fea4e69a97698ab3ea699147a6e4e5ccccf0cd",
+      "documents.json": "2907ef99ac69d0f19e94be7310396987d83b257620ac454d1c9788d014326191",
+      "golden-set.json": "4c59a892113aaf3ea74ecb9310f88aded3419141238c4cba33351c4ad15eaa71"
+    }
+  },
+  "sources": {
+    "miracl": {
+      "files": {
+        "en-corpus_dev-00000-of-00001.parquet": {
+          "bytes": 61654847,
+          "sha256": "82177636638bc6a9b99797eee202f26aab835b1fe8a1934b9e8a857456781695",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/en-corpus/dev-00000-of-00001.parquet"
+        },
+        "en-qrels_dev-00000-of-00001.parquet": {
+          "bytes": 90314,
+          "sha256": "c03d2cb97f55b89c814c2b5dbc004e6254d4747fca5e2831933d0a7cab92ff92",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/en-qrels/dev-00000-of-00001.parquet"
+        },
+        "en-queries_dev-00000-of-00001.parquet": {
+          "bytes": 28760,
+          "sha256": "22e01abd8ff14bee3c7f19482b91934f1e11860ebc63feb66c21ad2f7e688de9",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/en-queries/dev-00000-of-00001.parquet"
+        },
+        "fi-corpus_dev-00000-of-00001.parquet": {
+          "bytes": 61695473,
+          "sha256": "23f9f28cda2f58ffad939431b37561068b158d6ad8ef7a3e597657683aaf136e",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/fi-corpus/dev-00000-of-00001.parquet"
+        },
+        "fi-qrels_dev-00000-of-00001.parquet": {
+          "bytes": 90216,
+          "sha256": "2825ecabdcfa025f815338ae86c13600333c66f5e9eb4fcd8a6395a829fdfed3",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/fi-qrels/dev-00000-of-00001.parquet"
+        },
+        "fi-queries_dev-00000-of-00001.parquet": {
+          "bytes": 36246,
+          "sha256": "e02c54a7b4076cc527b0ef6be494516d7011a54c28ef392e1f1b9be19604aaba",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/fi-queries/dev-00000-of-00001.parquet"
+        },
+        "ja-corpus_dev-00000-of-00001.parquet": {
+          "bytes": 66697002,
+          "sha256": "365f2779f9ad290383f87bab863815365bf6a35aa5e1090fdd2684aecc2c9e60",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/ja-corpus/dev-00000-of-00001.parquet"
+        },
+        "ja-qrels_dev-00000-of-00001.parquet": {
+          "bytes": 83513,
+          "sha256": "dbaf28a360baa18049463d735136ae4ac8aa25f491aec1bbd115909cdd7f9078",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/ja-qrels/dev-00000-of-00001.parquet"
+        },
+        "ja-queries_dev-00000-of-00001.parquet": {
+          "bytes": 33875,
+          "sha256": "0cc3d8da2951123479c2c0fc686b378c1ea3804eeb17fbc15883d0532ae68ca2",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/ja-queries/dev-00000-of-00001.parquet"
+        },
+        "ru-corpus_dev-00000-of-00001.parquet": {
+          "bytes": 99248277,
+          "sha256": "04efb7c5f194d2b0b17eaa231dac2155fd7764de4d39ccc9cc79e2e71682ae4e",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/ru-corpus/dev-00000-of-00001.parquet"
+        },
+        "ru-qrels_dev-00000-of-00001.parquet": {
+          "bytes": 107515,
+          "sha256": "0e33fe9858b35abf534e8582715950c7a86dcd1639f4eed26a5670a2325b276a",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/ru-qrels/dev-00000-of-00001.parquet"
+        },
+        "ru-queries_dev-00000-of-00001.parquet": {
+          "bytes": 53139,
+          "sha256": "1f2b908ec459217efa8287d9fffc4d7e869cdfb57e860dd47b4c7acc50e9b510",
+          "url": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/resolve/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c/ru-queries/dev-00000-of-00001.parquet"
+        }
+      },
+      "license": "CC BY-SA 4.0",
+      "reference": "https://huggingface.co/datasets/mteb/MIRACLRetrievalHardNegatives/tree/d7d94fa4b946cec4a27c84653aa0cf6b33f74a3c"
+    },
+    "mldr": {
+      "files": {
+        "mldr-v1.0-ru_corpus.jsonl.gz": {
+          "bytes": 172664990,
+          "sha256": "7a1777b7eea15d95ab2df4eb637b0e6cda91e7664484d7c1b9bec9dc154872c4",
+          "url": "https://huggingface.co/datasets/Shitao/MLDR/resolve/d67138e705d963e346253a80e59676ddb418810a/mldr-v1.0-ru/corpus.jsonl.gz"
+        },
+        "mldr-v1.0-ru_dev.jsonl.gz": {
+          "bytes": 11106763,
+          "sha256": "0e74678e657acffe89c7c0bc954771d4568d125396983e0f9028c8b9a471e8cf",
+          "url": "https://huggingface.co/datasets/Shitao/MLDR/resolve/d67138e705d963e346253a80e59676ddb418810a/mldr-v1.0-ru/dev.jsonl.gz"
+        },
+        "mldr-v1.0-ru_test.jsonl.gz": {
+          "bytes": 11497386,
+          "sha256": "8ae9b5fbb6e8caf528268ea8d38e2e213eabe78d3e27ccb4dc639b5f7608528b",
+          "url": "https://huggingface.co/datasets/Shitao/MLDR/resolve/d67138e705d963e346253a80e59676ddb418810a/mldr-v1.0-ru/test.jsonl.gz"
+        }
+      },
+      "license": "MIT (MLDR dataset card)",
+      "reference": "https://huggingface.co/datasets/Shitao/MLDR/tree/d67138e705d963e346253a80e59676ddb418810a"
+    },
+    "scifact": {
+      "files": {
+        "scifact.zip": {
+          "bytes": 2816079,
+          "sha256": "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165",
+          "url": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip"
+        }
+      },
+      "license": "CC BY 4.0 (claims and annotations), ODC-By 1.0 (S2ORC abstracts)",
+      "md5": "5f7d1de60b170fc8027bb7898e2efca1",
+      "reference": "https://github.com/beir-cellar/beir/blob/ef83d29307061c65d04b035b4f4e7c18bd8374af/README.md#L358",
+      "terms": "https://github.com/allenai/scifact/blob/master/LICENSE.md"
+    },
+    "xquad": {
+      "files": {
+        "xquad.en.json": {
+          "bytes": 609383,
+          "sha256": "e4c57d1c9143aaa1c5d265ba5987a65f4e69528d2a98f29d6e75019b10344f29",
+          "url": "https://raw.githubusercontent.com/google-deepmind/xquad/7d30520c717524000f0d9d2f9c10a069acd9d285/xquad.en.json"
+        },
+        "xquad.ru.json": {
+          "bytes": 1896368,
+          "sha256": "208d5b1aa154c52b1b5c5eda16281e455e8fd198cdb9af3f469f0d6037d973bf",
+          "url": "https://raw.githubusercontent.com/google-deepmind/xquad/7d30520c717524000f0d9d2f9c10a069acd9d285/xquad.ru.json"
+        }
+      },
+      "license": "CC BY-SA 4.0",
+      "reference": "https://github.com/google-deepmind/xquad/tree/7d30520c717524000f0d9d2f9c10a069acd9d285"
+    }
+  }
+}
