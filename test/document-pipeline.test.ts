@@ -109,6 +109,7 @@ it('indexes a CRLF Markdown projection and reads the current unprojected body', 
   assert.equal(result.path, name);
   assert.deepEqual(result.aliases, ['Сатурн']);
   assert.equal(result.previewAnchors?.[0]?.charEnd, body.length);
+  assert.equal(result.previewAnchors?.[0]?.matchStart, body.indexOf('планеты'));
   assert.match(result.snippet, /планеты/);
   assert.ok(!JSON.stringify(result).includes('скрыто'));
   assert.deepEqual(await search('скрыто', { mode: 'fulltext' }), []);
@@ -629,6 +630,174 @@ it.each([false, true])(
   },
 );
 
+it('keeps a short semantic passage instead of expanding to the unrelated note opening', async () => {
+  const first = 'Unrelated opening. '.repeat(24) + '\r\n\r\n';
+  const last = '## Compass\r\n\r\nMagnetic rocks point north even in dense fog.';
+  storage.upsertSearchNote({
+    path: 'fog.md',
+    title: 'Fog',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content: first + last,
+    chunks: [
+      {
+        text: last,
+        embedding: new Float32Array([1, 0, 0, 0]),
+        headingPath: '## Compass',
+        charStart: first.length,
+        charEnd: first.length + last.length,
+      },
+    ],
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  try {
+    const [row] = await search('finding my way', { mode: 'semantic', anchors: true });
+    assert.ok(row);
+    const anchor = row.previewAnchors?.[0];
+    assert.equal(anchor?.matchText, 'Magnetic rocks point north even in dense fog.');
+    assert.equal(anchor.matchStart, first.length + '## Compass\r\n\r\n'.length);
+    assert.ok(row.snippet.includes(anchor.matchText));
+    assert.ok(!row.snippet.includes('Unrelated'));
+    const [within] = await search('finding my way', { mode: 'semantic', within: 'fog.md' });
+    assert.equal(within?.line, 5);
+  } finally {
+    query.mockRestore();
+  }
+});
+
+it('uses a literal hit inside a winning semantic chunk without changing its extent or rank', async () => {
+  const prefix = '## Report\n\n' + 'Prologue. '.repeat(40) + '\n\n';
+  const passage = 'The vessel went ashore near an abandoned lighthouse.';
+  const content = prefix + passage;
+  storage.upsertSearchNote({
+    path: 'launch.md',
+    title: 'Launch',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [
+      {
+        text: content,
+        embedding: new Float32Array([1, 0, 0, 0]),
+        headingPath: '## Report',
+        charStart: 0,
+        charEnd: content.length,
+      },
+    ],
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  try {
+    const [plain] = await search('lighthouse', { mode: 'hybrid' });
+    const [hit] = await search('lighthouse', { mode: 'hybrid', anchors: true });
+    assert.equal(hit?.score, plain?.score);
+    assert.equal(hit?.previewAnchors?.length, 1);
+    const anchor = hit.previewAnchors[0]!;
+    assert.equal(anchor.kind, 'semantic');
+    assert.equal(anchor.charStart, 0);
+    assert.equal(anchor.charEnd, content.length);
+    assert.equal(anchor.matchStart, content.indexOf('lighthouse'));
+    assert.equal(anchor.matchText, passage);
+    assert.ok(hit.snippet.includes(passage));
+    assert.ok(!hit.snippet.includes('Prologue'));
+  } finally {
+    query.mockRestore();
+  }
+});
+
+it('centers a long Markdown excerpt and anchor on the actual token in both search scopes', async () => {
+  const prefix = 'Routine observations '.repeat(30);
+  const content = prefix + 'tigershark near the reef. ' + 'Logbook. '.repeat(60);
+  storage.upsertSearchNote({
+    path: 'ocean.md',
+    title: 'Ocean',
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content,
+    chunks: [{ text: content, embedding: null, charStart: 0, charEnd: content.length }],
+  });
+  for (const within of [undefined, 'ocean.md']) {
+    const [hit] = await search('tigershark', {
+      within,
+      anchors: true,
+      mode: 'fulltext',
+      snippetLength: 100,
+    });
+    const anchor = hit?.previewAnchors?.[0];
+    assert.equal(anchor?.matchStart, prefix.length);
+    assert.ok(anchor.matchText.includes('tigershark'));
+    assert.ok(hit);
+    assert.ok(hit.snippet.includes('tigershark'));
+    assert.ok(hit.snippet.length <= 100);
+  }
+});
+
+it('retains the explanatory paragraph under a short heading without the next section', async () => {
+  const heading = '## Graph';
+  const body = 'A **graph** shows connections. See also [[Graph view]].';
+  const section = heading + '\r\n\r\n' + body;
+  const content = section + '\r\n\r\n## Hotkey\r\nKeyboard shortcuts.';
+  storage.upsertSearchNote({
+    path: 'glossary.md',
+    title: 'Glossary',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [
+      {
+        text: section,
+        headingPath: heading,
+        embedding: null,
+        charStart: 0,
+        charEnd: section.length,
+      },
+    ],
+  });
+  const [hit] = await search('graph view', { mode: 'fulltext', anchors: true });
+  assert.ok(hit?.snippet.includes(body));
+  assert.equal(hit?.snippet.split('## Graph').length, 2);
+  assert.ok(!hit?.snippet.includes('Hotkey'));
+  const anchor = hit?.previewAnchors?.[0];
+  assert.ok(anchor?.matchText.includes('shows connections'));
+  assert.equal(anchor?.matchStart, content.indexOf(body));
+});
+
+it('keeps nearby text from the same projection after a short matching line', async () => {
+  const content = 'Visible planetary text.\n%%hiddenneedle%%';
+  storage.upsertSearchNote({
+    path: 'planet.md',
+    title: 'Planet',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [{ text: content, embedding: null, charStart: 0, charEnd: content.length }],
+  });
+  const [hit] = await search('planetary', { mode: 'fulltext', anchors: true });
+  assert.equal(hit?.snippet, content);
+  assert.equal(hit?.previewAnchors?.[0]?.matchText, 'Visible planetary text.');
+});
+
+it('keeps bounded anchored text valid when a limit falls inside an emoji', async () => {
+  const content = 'needle ' + 'x'.repeat(72) + '🌷' + ' ending';
+  storage.upsertSearchNote({
+    path: 'garden.md',
+    title: 'Garden',
+    hash: '',
+    tags: [],
+    mtime: 1,
+    content,
+    chunks: [{ text: content, embedding: null, charStart: 0, charEnd: content.length }],
+  });
+  const [hit] = await search('needle', { mode: 'fulltext', anchors: true, snippetLength: 80 });
+  const before = content.slice(0, 79);
+  assert.equal(hit?.snippet, before);
+  assert.equal(hit?.previewAnchors?.[0]?.matchText, before);
+});
+
 it('releases large source projections after rendering without rereading them for short previews', async () => {
   const { AsyncLocalStorage } = await import('node:async_hooks');
   const fs = (await import('node:fs')).default;
@@ -666,7 +835,7 @@ it('releases large source projections after rendering without rereading them for
     });
     assert.equal(rows.length, 2);
     for (const row of rows) {
-      assert.equal(row.snippet, opening.slice(0, 400));
+      assert.equal(row.snippet, last);
       assert.equal(row.previewAnchors?.[0]?.charStart, text.length - last.length);
     }
     assert.equal(reads.mock.calls.filter(([file]) => String(file).endsWith('.md')).length, 2);

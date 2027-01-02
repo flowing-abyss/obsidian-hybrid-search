@@ -1,10 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import {
-  buildMatchText,
-  buildMatchTextFromMarkedSnippet,
-  stripSnippetMarkers,
-} from '../content/chunker.js';
+import { buildMatchTextFromMarkedSnippet, stripSnippetMarkers } from '../content/chunker.js';
 import {
   extractMarkdownReferenceOccurrences,
   resolveMarkdownNoteLinks,
@@ -63,6 +59,7 @@ import {
 } from '../storage/search-queries.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
 import { lexicalQuery } from './lexical-query.js';
+import { lexicalPassage, semanticMatch } from './markdown-passage.js';
 import { searchPassages } from './passages.js';
 import { readPdf, resolveEvidence } from './pdf.js';
 import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
@@ -109,6 +106,8 @@ interface MatchAnchor {
   matchText: string; // first ~80 stripped chars of chunk body for DOM block lookup
   charStart: number | null; // null if chunk indexed before this migration
   charEnd: number | null;
+  /** Specific UTF-16 point within the body-relative chunk, when known. */
+  matchStart?: number;
 }
 
 export interface SearchResult {
@@ -371,9 +370,9 @@ export function searchBm25(
             offset >= 0 || (snippet && !snippet.includes(SNIPPET_MARK_START))
               ? snippetChunk(row.path, offset >= 0 ? offset : snippet.search(/\S/))
               : undefined;
-          if (!keepVector) {
+          if (!keepVector || buildAnchors) {
             const heading = snippetLength ? snippetHeading(data?.headingPath, clean) : '';
-            result.snippet = heading + clean;
+            if (!keepVector) result.snippet = heading + clean;
             // Keep the full original input for the reranker. The display cap is
             // applied only after ranking and must not hide a late match.
             const end = snippet.indexOf(SNIPPET_MARK_END);
@@ -608,6 +607,42 @@ function capSnippet(text: string, limit: number, hit: RawResult['hit']): string 
   return text.slice(0, text.codePointAt(limit - 1)! > 0xffff ? limit - 1 : limit);
 }
 
+// Run only after final ranking. The reranker still sees the original chunk
+// and FTS snippet, independent of the client's requested display window.
+function focusMarkdownPassage(result: RawResult, limit: number) {
+  const { hit, semanticAnchor, bm25Anchor } = result;
+  if (!hit || !bm25Anchor || hit.offset < 0) return;
+  delete result.hit;
+  const passage = lexicalPassage(result.path, hit.offset, hit.end - hit.start, limit);
+  if (!passage) return;
+  const { matchStart } = passage.line;
+  if (bm25Anchor.charEnd != null && matchStart >= bm25Anchor.charEnd) {
+    bm25Anchor.charStart = passage.line.charStart;
+    bm25Anchor.charEnd = passage.line.charEnd;
+  }
+  bm25Anchor.matchStart = matchStart;
+  bm25Anchor.matchText = passage.matchText || bm25Anchor.matchText;
+  if (semanticAnchor) {
+    if (
+      semanticAnchor.charStart == null ||
+      semanticAnchor.charEnd == null ||
+      matchStart < semanticAnchor.charStart ||
+      matchStart >= semanticAnchor.charEnd
+    )
+      return;
+    semanticAnchor.matchStart = matchStart;
+    semanticAnchor.matchText = bm25Anchor.matchText;
+  }
+  const heading = snippetHeading(
+    (semanticAnchor ?? bm25Anchor).headingPath,
+    passage.snippet.replaceAll('\r\n', '\n'),
+  );
+  result.snippet =
+    heading.length + passage.snippet.length <= limit && heading.trim() !== passage.snippet
+      ? heading + passage.snippet
+      : passage.snippet;
+}
+
 function snippetChunk(path: string, offset: number) {
   const row = readSnippetChunk(path, offset);
   if (!row || 'headingPath' in row) return row;
@@ -689,7 +724,7 @@ function searchVector(
             result.semanticAnchor = {
               kind: 'semantic',
               headingPath: fragment.heading,
-              matchText: buildMatchText(fragment.text),
+              ...semanticMatch(row.path, row.start, fragment.text),
               charStart: row.char_start ?? null,
               charEnd: row.char_end ?? null,
             };
@@ -1452,12 +1487,14 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     for (const raw of filteredResults) {
       loadMatch(raw);
       if (isPdf(raw.path)) continue;
+      if (options.anchors) focusMarkdownPassage(raw, snippetLength);
       for (const anchor of [raw.semanticAnchor, raw.bm25Anchor]) {
         if (!anchor) continue;
         anchor.matchText = detached(anchor.matchText);
         if (anchor.headingPath) anchor.headingPath = detached(anchor.headingPath);
       }
       const needsOpening =
+        !(options.anchors && (raw.semanticAnchor || raw.bm25Anchor)) &&
         raw.snippet.length < snippetLength &&
         (!raw.hit || raw.hit.offset + raw.hit.end - raw.hit.start <= snippetLength);
       const large = takeLargeDocument(raw.path);

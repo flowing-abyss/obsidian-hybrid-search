@@ -13,10 +13,12 @@ import {
   clearIndexFailures,
   getActiveContentPolicySignature,
   getStoredEmbeddingDim,
+  getStoredIgnorePatterns,
   getStoredModel,
   IndexInitializationBusyError,
   initVecTable,
   openDb,
+  readIndexOwner,
   recordIndexFailure,
   repairIndexIntegrity,
   saveConfigMeta,
@@ -131,6 +133,7 @@ export interface IndexService {
 export function createIndexService(): IndexService {
   let watcher: WatcherHandle | undefined;
   let started = false;
+  let startupIgnorePatterns: string | undefined;
   let closed = false;
   let unreapedFilter: ContentFilter | undefined;
   const raw = config.contentIgnorePatternsRaw;
@@ -154,6 +157,14 @@ export function createIndexService(): IndexService {
     owner: OwnerRunContext,
     work: (run: IndexRunContext, fail: (operation: string, error: unknown) => void) => Promise<T>,
   ): Promise<T> {
+    if (started) {
+      // Only a new service on an idle index can apply its startup override.
+      // A returning owner must use the rules published while it was waiting.
+      const published = getStoredIgnorePatterns();
+      if (published !== undefined && published !== startupIgnorePatterns)
+        process.env.OBSIDIAN_IGNORE_PATTERNS = published;
+      startupIgnorePatterns = undefined;
+    }
     if (unreapedFilter) {
       await unreapedFilter.close();
       unreapedFilter = undefined;
@@ -308,6 +319,9 @@ export function createIndexService(): IndexService {
       if (closed) throw new Error('Indexing service is closed');
       if (started) return;
       started = true;
+      const owner = readIndexOwner();
+      if (!owner.token || owner.expiresAt <= Date.now())
+        startupIgnorePatterns = getStoredIgnorePatterns();
       if (!configurationError && getActiveContentPolicySignature() !== desired) {
         // Only a newly started service can request an automatic policy change.
         // Followers that later acquire ownership must accept the published policy.

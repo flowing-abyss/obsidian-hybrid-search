@@ -3,7 +3,12 @@ import { PdfExtractionError } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { activeModelName, getEmbeddingDim, primeEmbeddingDim } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
-import { getStoredEmbeddingDim, recordIndexFailure, withIndexMutation } from '../storage/db.js';
+import {
+  getStoredEmbeddingDim,
+  recordIndexFailure,
+  saveIgnoreSettings,
+  withIndexMutation,
+} from '../storage/db.js';
 import { IndexLeaseLostError } from '../storage/index-ownership.js';
 import {
   beginRebuild,
@@ -172,7 +177,8 @@ export async function rebuildIndex(
         setRebuildReferences(run.lease, id, row.note.path, resolveReferences(row.note));
       const published = await retryIndexWrite(run, () =>
         withIndexMutation(run.lease, () => {
-          const finalFiles = scanVault(undefined, run);
+          const finalPolicy = createIgnorePolicy();
+          const finalFiles = scanVault(finalPolicy, run);
           const stable =
             finalFiles.length === rows.length + unreadable.size &&
             finalFiles.every((file) => {
@@ -203,6 +209,7 @@ export async function rebuildIndex(
             });
           if (!stable) return false;
           publishRebuild(run.lease, id);
+          saveIgnoreSettings(run.lease, config.ignorePatterns, finalPolicy.signature());
           recordUnreadable(run, unreadable);
           return true;
         }),

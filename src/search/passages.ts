@@ -2,7 +2,7 @@ import { isPdf } from '../content/pdf.js';
 import type { FilterPredicate } from '../contracts/filter-predicate.js';
 import { activeModelName } from '../inference/embedder.js';
 import { assertEmbeddingModelCompatible, hasVecTable } from '../storage/db.js';
-import { digest, projectedLine } from '../storage/document-text.js';
+import { digest } from '../storage/document-text.js';
 import {
   acceptsDocument,
   bodyLine,
@@ -14,6 +14,7 @@ import { rankedPages } from '../storage/pdf-queries.js';
 import { readFragment, readNoteIdentity } from '../storage/search-queries.js';
 import { renderMatch } from '../storage/snippets.js';
 import { lexicalQuery } from './lexical-query.js';
+import { lexicalPassage, semanticMatch } from './markdown-passage.js';
 import { resolveEvidence } from './pdf.js';
 import type { SearchOptions, SearchResult } from './searcher.js';
 
@@ -24,6 +25,7 @@ interface Place {
   lexical?: number;
   text?: string;
   offset?: number;
+  length?: number;
 }
 type Anchor = NonNullable<SearchResult['previewAnchors']>[number];
 type Hit = NonNullable<ReturnType<typeof readNoteIdentity>> & {
@@ -131,6 +133,7 @@ function notePlaces(path: string, expression: string, chunks: Passage[]) {
             .map((part) => part.split('\x02')[0]!.toLowerCase()),
         ).size;
         place.offset = start + offset;
+        place.length = snippet.indexOf('\x02') - snippet.indexOf('\x01') - 1;
         place.text = snippet.replaceAll('\x01', '').replaceAll('\x02', '');
       }
     }
@@ -168,21 +171,25 @@ function rank(places: Place[], hybrid: boolean) {
   return [...scores].sort((a, b) => b[1] - a[1]);
 }
 
-function noteHit(hit: Hit, place: Place, lineAt: (offset: number) => number) {
+function noteHit(hit: Hit, place: Place, lineAt: (offset: number) => number, limit: number) {
   const fragment = place.chunk && readFragment(place.chunk);
-  const line =
+  const passage =
     place.offset === undefined
       ? undefined
-      : projectedLine(markdownProjection(hit.path), place.offset);
-  hit.snippet = place.text || fragment?.text || '';
-  const from = line?.charStart ?? place.chunk?.char_start;
+      : lexicalPassage(hit.path, place.offset, place.length!, limit);
+  const line = passage?.line;
+  hit.snippet = passage?.snippet ?? place.text ?? fragment?.text ?? '';
+  const match = passage
+    ? { matchText: passage.matchText, matchStart: passage.line.matchStart }
+    : semanticMatch(hit.path, place.chunk?.start ?? 0, hit.snippet);
+  const from = match.matchStart ?? line?.charStart ?? place.chunk?.char_start;
   if (from != null) hit.line = lineAt(from);
   hit.primaryAnchorIndex = 0;
   hit.previewAnchors = [
     {
       kind: place.lexical ? 'bm25' : 'semantic',
       headingPath: fragment?.heading ?? null,
-      matchText: hit.snippet.trim().slice(0, 80),
+      ...match,
       charStart: line?.charStart ?? place.chunk?.char_start ?? null,
       charEnd: line?.charEnd ?? place.chunk?.char_end ?? null,
     },
@@ -235,7 +242,7 @@ export async function searchPassages(
       },
     };
     if (place.page) await pageHit(hit, place, expression);
-    else noteHit(hit, place, lineAt!);
+    else noteHit(hit, place, lineAt!, options.snippetLength ?? 300);
     if (hit.annotation) hit.score = Math.min(1, hit.score * 1.03);
     results.push(hit);
     if (results.length === (options.limit ?? 10)) break;

@@ -170,7 +170,7 @@ export function projectedLine({ text, parts }: Projection, offset: number) {
   let end = next < 0 ? text.length : next;
   if (text[end - 1] === '\r') end--;
   const throughLine = text.slice(0, end);
-  if (!parts) return { throughLine, charStart: start, charEnd: end };
+  if (!parts) return { throughLine, charStart: start, charEnd: end, matchStart: offset };
   let at = 0;
   for (const part of JSON.parse(parts) as SourcePart[]) {
     const length = typeof part === 'string' ? part.length : part[1] - part[0];
@@ -178,6 +178,7 @@ export function projectedLine({ text, parts }: Projection, offset: number) {
       if (typeof part === 'string') return;
       return {
         throughLine,
+        matchStart: part[0] + offset - at,
         charStart: part[0] + Math.max(0, start - at),
         charEnd: part[0] + Math.min(length, end - at),
       };

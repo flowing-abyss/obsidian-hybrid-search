@@ -542,18 +542,19 @@ function cleanupNfcPaths(db: DB): boolean {
   return changed;
 }
 
-function restoreIgnorePatterns(db: DB): void {
-  if (process.env.OBSIDIAN_IGNORE_PATTERNS === undefined) {
-    const stored = db.prepare("SELECT value FROM settings WHERE key = 'ignore_patterns'").get() as
-      { value: string } | undefined;
-    if (stored?.value) {
-      try {
-        const patterns = JSON.parse(stored.value) as string[];
-        process.env.OBSIDIAN_IGNORE_PATTERNS = patterns.join(',');
-      } catch {
-        // Invalid JSON, ignore
-      }
-    }
+export function getStoredIgnorePatterns(): string | undefined {
+  const stored = getDb()
+    .prepare("SELECT value FROM settings WHERE key='ignore_patterns'")
+    .pluck()
+    .get();
+  if (typeof stored !== 'string') return undefined;
+  try {
+    const patterns: unknown = JSON.parse(stored);
+    if (Array.isArray(patterns) && patterns.every((pattern) => typeof pattern === 'string'))
+      return patterns.join(',');
+  } catch {
+    // Ignore malformed saved defaults.
+    return undefined;
   }
 }
 
@@ -680,7 +681,10 @@ export function openDb({ rebuild = false }: { rebuild?: boolean } = {}): DB {
         _ownership.release(lease);
       }
     }
-    restoreIgnorePatterns(db);
+    if (process.env.OBSIDIAN_IGNORE_PATTERNS === undefined) {
+      const saved = getStoredIgnorePatterns();
+      if (saved !== undefined) process.env.OBSIDIAN_IGNORE_PATTERNS = saved;
+    }
     return db;
   } catch (err) {
     _ownership = null;
@@ -1742,10 +1746,19 @@ export function getNotesNeedingRepair(): string[] {
   ).map((row) => row.path);
 }
 
-/**
- * Returns paths of notes that should be removed because they now match ignore patterns.
- * Stores new patterns in settings. Returns empty array if patterns unchanged.
- */
+export function saveIgnoreSettings(
+  lease: IndexLease,
+  patterns: readonly string[],
+  signature: string,
+): void {
+  withIndexMutation(lease, () => {
+    const set = getDb().prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    set.run('ignore_patterns', JSON.stringify([...patterns].sort((a, b) => a.localeCompare(b))));
+    set.run('ignore_state_signature', signature);
+  });
+}
+
+/** Remove newly ignored notes and store the rules in the same transaction. */
 export function cleanupIgnoredNotes(
   lease: IndexLease,
   patterns: string[],
@@ -1753,50 +1766,19 @@ export function cleanupIgnoredNotes(
   isIgnoredPath: (path: string) => boolean = isIgnored,
 ): string[] {
   return withIndexMutation(lease, () => {
-    const paths = pathsForIgnoreChange(patterns, signature, isIgnoredPath);
+    const db = getDb();
+    const stored = db
+      .prepare("SELECT value FROM settings WHERE key='ignore_state_signature'")
+      .pluck()
+      .get();
+    if (stored === signature && getStoredIgnorePatterns() !== undefined) return [];
+    saveIgnoreSettings(lease, patterns, signature);
+    const paths = (db.prepare('SELECT path FROM notes').all() as { path: string }[])
+      .map((r) => r.path)
+      .filter(isIgnoredPath);
     for (const notePath of paths) deleteNote(lease, notePath, true);
     return paths;
   });
-}
-
-function pathsForIgnoreChange(
-  patterns: string[],
-  signature = getIgnoreSignature(),
-  isIgnoredPath: (path: string) => boolean = isIgnored,
-): string[] {
-  const db = getDb();
-  const patternsKey = 'ignore_patterns';
-  const signatureKey = 'ignore_state_signature';
-  const storedPatterns = db
-    .prepare(`SELECT value FROM settings WHERE key = '${patternsKey}'`)
-    .get() as { value: string } | undefined;
-  const stored = db.prepare(`SELECT value FROM settings WHERE key = '${signatureKey}'`).get() as
-    { value: string } | undefined;
-  const storedSignature = storedPatterns ? stored : undefined;
-  const patternsJson = JSON.stringify([...patterns].sort((a, b) => a.localeCompare(b)));
-
-  if (storedSignature && storedSignature.value === signature) return [];
-
-  db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('${patternsKey}', ?)`).run(
-    patternsJson,
-  );
-  db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('${signatureKey}', ?)`).run(
-    signature,
-  );
-
-  if (!storedSignature) {
-    // No stored patterns — check if DB has notes
-    // If yes, this is a "reset" scenario, need to filter by new patterns
-    // If no, this is truly a first run
-    const noteCount = (db.prepare('SELECT COUNT(*) as c FROM notes').get() as { c: number }).c;
-    if (noteCount === 0) return [];
-  }
-
-  // Return all DB paths that match the new ignore patterns
-  const allPaths = (db.prepare('SELECT path FROM notes').all() as { path: string }[])
-    .map((r) => r.path)
-    .filter((p) => isIgnoredPath(p));
-  return allPaths;
 }
 
 export function saveConfigMeta(

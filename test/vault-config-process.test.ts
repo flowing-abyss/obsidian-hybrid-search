@@ -1138,6 +1138,24 @@ it('explicit empty ignore wins while empty API variables restore A', async () =>
   assert.deepEqual(status.ignore_patterns, []);
 }, 20_000);
 
+it('reindex --force publishes cleared ignore patterns for subsequent processes', async () => {
+  await seedVault(vaultA, 'model-A', endpointA, 'keep.md', LEGACY_CLI);
+  const settings = { OBSIDIAN_VAULT_PATH: vaultA };
+  const rebuilt = await runCli(
+    ['reindex', '--force'],
+    vaultA,
+    childEnv({ ...settings, OBSIDIAN_IGNORE_PATTERNS: '' }),
+  );
+  assert.equal(rebuilt.code, 0, rebuilt.stderr);
+  const status = await cliStatus(vaultA, settings);
+  assert.deepEqual(status.ignore_patterns, []);
+  const publishedSignature = dbSetting(vaultA, 'ignore_state_signature');
+  const subsequent = await runCli(['reindex'], vaultA, childEnv(settings));
+  assert.equal(subsequent.code, 0, subsequent.stderr);
+  assert.equal(dbSetting(vaultA, 'ignore_state_signature'), publishedSignature);
+  assert.equal(snapshot(vaultA).fts.length, 1, 'keep.md remains searchable after a restart');
+}, 20_000);
+
 it('saved OpenAI default URL without key keeps local embedding mode', async () => {
   const first = await cliStatus(vaultA, { OBSIDIAN_VAULT_PATH: vaultA });
   assert.equal(first.api_base_url, null);
