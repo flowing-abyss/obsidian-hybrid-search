@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import { open } from 'node:fs/promises';
 import path from 'node:path';
 
 interface NoteSourceReader {
   fingerprint(notePath: string): string;
+  binary(notePath: string, maxBytes: number): Promise<Buffer | null>;
   read(notePath: string): string | null;
 }
 
@@ -105,7 +107,33 @@ export function createNoteSourceReader(vaultPath: string): NoteSourceReader {
       const { dev, ino, size, mtimeMs, ctimeMs } = entry.stat;
       return [dev, ino, size, mtimeMs, ctimeMs].join('/');
     },
+    async binary(notePath, maxBytes) {
+      const entry = locate(notePath);
+      if (!entry) return null;
+      if (entry.stat.size > maxBytes) throw new Error('Source exceeds the binary read limit');
+      const file = await open(entry.file, 'r');
+      try {
+        const current = await file.stat();
+        if (
+          current.ino !== entry.stat.ino ||
+          current.dev !== entry.stat.dev ||
+          current.size !== entry.stat.size
+        )
+          throw readError(notePath, new Error('Source changed'));
+        const bytes = Buffer.allocUnsafeSlow(current.size);
+        let at = 0;
+        while (at < bytes.length) {
+          const { bytesRead } = await file.read(bytes, at, bytes.length - at, at);
+          if (!bytesRead) return null;
+          at += bytesRead;
+        }
+        return bytes;
+      } finally {
+        await file.close();
+      }
+    },
     read(notePath) {
+      if (/\.pdf$/i.test(notePath)) return null;
       const entry = locate(notePath);
       return entry ? readFile(entry.file, notePath) : null;
     },

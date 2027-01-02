@@ -73,7 +73,7 @@ export function readDependencies() {
   return scope.getStore()?.dependencies;
 }
 
-function restore(body: string, parts: string | null): string {
+export function restore(body: string, parts: string | null): string {
   if (!parts) return body;
   return (JSON.parse(parts) as SourcePart[])
     .map((part) => (typeof part === 'string' ? part : body.slice(part[0], part[1])))

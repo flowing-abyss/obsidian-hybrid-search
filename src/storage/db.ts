@@ -20,6 +20,7 @@ import {
   type FragmentRow,
 } from './document-text.js';
 import { bumpIndexVersion } from './index-state.js';
+import { publishPages } from './pdf-index.js';
 import { prepareRead } from './read-statement.js';
 import { closeRenderer } from './snippets.js';
 
@@ -934,6 +935,7 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
 }
 
 export interface PreparedIndexNote {
+  pdf?: import('../content/document.js').PdfSpan[];
   sourceCtime?: number;
   path: string;
   title: string;
@@ -956,6 +958,7 @@ export interface PreparedIndexNote {
     charStart?: number | null;
     charEnd?: number | null;
     sourceSpans?: readonly SourcePart[] | null;
+    pdfInput?: string;
     start?: number;
     end?: number;
     page?: number;
@@ -1178,6 +1181,7 @@ function writeDocument(
 }
 
 function insertChunks(db: DB, noteId: number, note: PreparedIndexNote): void {
+  publishPages(db, noteId, note);
   const { chunks } = note;
   if (!chunks.length) return;
   const insertChunk = db.prepare(
@@ -1209,6 +1213,8 @@ function insertChunks(db: DB, noteId: number, note: PreparedIndexNote): void {
       // sqlite-vec vec0 requires INTEGER (BigInt), not REAL (JS number)
       const chunkId = BigInt(result.lastInsertRowid);
       insertVec.run(chunkId, embedding);
+      if (chunk.pdfInput)
+        db.prepare('INSERT INTO pdf_inputs VALUES(?,?)').run(chunkId, chunk.pdfInput);
     }
   }
 }

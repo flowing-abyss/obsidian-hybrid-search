@@ -1,0 +1,117 @@
+import { createHash } from 'node:crypto';
+import { extractPdf, pdfLimit, pdfVersion } from '../content/pdf.js';
+import { config } from '../runtime/config.js';
+import { digest, readDependencies, restore } from '../storage/document-text.js';
+import { pdfPage, rankedPages, type PageRow } from '../storage/pdf-queries.js';
+import { renderMatch } from '../storage/snippets.js';
+import { createNoteSourceReader } from '../vault/note-source.js';
+
+const cache = new Map<string, string>();
+let units = 0;
+function remember(key: string, text: string) {
+  while (cache.size >= 128 || units + text.length > 2_097_152) {
+    const first = cache.keys().next().value;
+    if (!first) return;
+    units -= cache.get(first)!.length;
+    cache.delete(first);
+  }
+  cache.set(key, text);
+  units += text.length;
+}
+
+// Serialize cold reads so simultaneous queries cannot multiply the binary
+// and WASM allocation budgets. Queued requests recheck the verified cache.
+let reading = Promise.resolve();
+function readPage(path: string, row: PageRow, explicit: boolean) {
+  const files = createNoteSourceReader(config.vaultPath);
+  const job = reading.then(async () => {
+    const fingerprint = files.fingerprint(path);
+    if (!fingerprint) return;
+    const key = JSON.stringify([
+      config.vaultPath,
+      path,
+      fingerprint,
+      row.source,
+      row.page,
+      row.hash,
+    ]);
+    let text = cache.get(key);
+    if (text === undefined || (explicit && row.ocr && !text)) {
+      const data = await files.binary(path, pdfLimit);
+      if (
+        !data ||
+        row.source !== pdfVersion + ':' + createHash('sha256').update(data).digest('hex')
+      )
+        return;
+      // The scan's source and physical page are verified. Only explicit
+      // reads pay for OCR if the indexed projection isn't in RAM.
+      if (row.ocr && !explicit) text = '';
+      else {
+        const result = await extractPdf(data, new AbortController().signal, row.page, !!row.ocr);
+        text = restore(result.pages[0]!.text, row.parts);
+        if (digest(text) !== row.hash) return;
+      }
+      if (files.fingerprint(path) !== fingerprint) return;
+      remember(key, text);
+    }
+    readDependencies()?.set(path, fingerprint);
+    return text;
+  });
+  reading = job.then(
+    () => {},
+    () => {},
+  );
+  return job;
+}
+
+export async function readPdf(path: string, page: number) {
+  const row = pdfPage(path, page);
+  if (!row)
+    throw new Error(`No indexed PDF page ${page} for ${path}. Check the page and run ohs reindex.`);
+  const text = await readPage(path, row, true);
+  if (text === undefined) throw new Error(`PDF changed or unavailable: ${path}. Run ohs reindex.`);
+  return text;
+}
+
+interface Candidate {
+  path: string;
+  snippet: string;
+  chunkText?: string;
+  page?: number;
+  pages?: number[];
+  pdfQuery?: string;
+  vectorPage?: { page: number; start: number; end: number };
+}
+
+export async function resolveEvidence(hit: Candidate) {
+  if (hit.page) return;
+  readDependencies()?.set(hit.path, '');
+  const lexical = hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery) : [];
+  const page = hit.vectorPage?.page ?? lexical[0] ?? 1;
+  const row = pdfPage(hit.path, page);
+  if (!row) return;
+  const text = await readPage(hit.path, row, false);
+  if (text === undefined) return;
+  hit.page = page;
+  const others = lexical.filter((n) => n !== page).slice(0, 3);
+  if (others.length) hit.pages = others;
+  const fragment = hit.vectorPage;
+  const body = fragment ? text.slice(fragment.start - row.start, fragment.end - row.start) : text;
+  hit.chunkText = body;
+  hit.snippet = body;
+  if (text && hit.pdfQuery && lexical.includes(page)) {
+    const start = '\u0001',
+      end = '\u0002';
+    const match = renderMatch(
+      { title: '', aliases: null },
+      row.hash,
+      text,
+      hit.pdfQuery,
+      start,
+      end,
+      64,
+    );
+    if (match.snippet) hit.snippet = match.snippet.replaceAll(start, '').replaceAll(end, '');
+    if (!fragment) hit.chunkText = hit.snippet;
+  }
+}

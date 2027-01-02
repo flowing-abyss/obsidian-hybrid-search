@@ -12,9 +12,10 @@ import {
 } from '../content/document.js';
 import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
 import { parseWikilinks } from '../content/note-extractor.js';
+import { isPdf, pdfDocument, pdfLimit, pdfVersion } from '../content/pdf.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
-import { activeModelName } from '../inference/embedder.js';
+import { activeModelName, useRemoteEmbeddings } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
 import type { ChunkPolicy } from '../storage/db.js';
 import {
@@ -50,7 +51,7 @@ import {
   createIgnorePolicyForFiles,
   type IgnorePolicy,
 } from '../vault/ignore.js';
-import { statNoteSource } from '../vault/note-source.js';
+import { createNoteSourceReader, statNoteSource } from '../vault/note-source.js';
 import { prepareChunkPolicy } from './chunk-policy.js';
 import {
   ContentFilterBatchCancelledError,
@@ -206,6 +207,10 @@ function resolveMarkdownReferencesForNote(
   };
 }
 
+function supportedDocument(name: string) {
+  return name.endsWith('.md') || isPdf(name);
+}
+
 function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generator<string> {
   let entries: { name: string; isDirectory(): boolean; isFile(): boolean }[];
   try {
@@ -224,7 +229,7 @@ function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generat
       if (!policy.isIgnored(rel + '/')) {
         yield* walkDir(full, policy);
       }
-    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+    } else if (entry.isFile() && supportedDocument(entry.name)) {
       yield full;
     }
   }
@@ -278,7 +283,15 @@ class SourcePreparationError extends Error {
 
 async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await readFile(fullPath, 'utf-8');
+    const pdf = isPdf(fullPath);
+    if (pdf && stat.size > pdfLimit) throw new Error('PDF exceeds 192 MiB');
+    const raw = pdf
+      ? await createNoteSourceReader(config.vaultPath).binary(
+          toPhysicalRelativePath(fullPath),
+          pdfLimit,
+        )
+      : await readFile(fullPath, 'utf-8');
+    if (raw === null) throw new Error('PDF changed during read. Retry after the edits settle.');
     const current = statNoteSource(config.vaultPath, fullPath);
     if (
       current.mtimeMs === stat.mtimeMs &&
@@ -303,7 +316,20 @@ export async function prepareIndexFile(
   }
 }
 
-async function prepareIndexFileWithSource(
+// Serialize the entire PDF preparation, including binary reads and model batches.
+// The Markdown batch size is unrelated to the memory cost of a long book.
+let pdfQueue = Promise.resolve();
+function prepareIndexFileWithSource(...args: Parameters<typeof prepareSource>) {
+  if (!isPdf(args[1])) return prepareSource(...args);
+  const job = pdfQueue.then(() => prepareSource(...args));
+  pdfQueue = job.then(
+    () => {},
+    () => {},
+  );
+  return job;
+}
+
+async function prepareSource(
   run: IndexRunContext,
   fullPath: string,
   contextLength: number,
@@ -314,12 +340,22 @@ async function prepareIndexFileWithSource(
   const relPath = toVaultRelativePath(fullPath);
   if (policy.isIgnored(relPath)) return { kind: 'ignored' };
   let stat: Stats;
-  let raw: string;
+  let raw: string | Buffer;
   let hash: string;
   try {
     stat = statNoteSource(config.vaultPath, fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
-    if (existing && existing.mtime === stat.mtimeMs && existing.source_ctime === stat.ctimeMs) {
+    const prefix = isPdf(fullPath) ? pdfVersion + ':' : '';
+    if (prefix && useRemoteEmbeddings() && process.env.OBSIDIAN_PDF_REMOTE !== 'true')
+      throw new Error(
+        'PDF requires local embeddings or consent to the configured provider via OBSIDIAN_PDF_REMOTE=true',
+      );
+    if (
+      existing &&
+      (!prefix || existing.hash?.startsWith(prefix)) &&
+      existing.mtime === stat.mtimeMs &&
+      existing.source_ctime === stat.ctimeMs
+    ) {
       return {
         kind: 'unchanged',
         path: relPath,
@@ -329,7 +365,7 @@ async function prepareIndexFileWithSource(
       };
     }
     ({ stat, raw } = await readStableSource(fullPath, stat));
-    hash = createHash('sha256').update(raw).digest('hex');
+    hash = prefix + createHash('sha256').update(raw).digest('hex');
     if (existing && existing.hash === hash) {
       return {
         kind: 'unchanged',
@@ -359,7 +395,7 @@ async function prepareIndexSource(
   fullPath: string,
   contextLength: number,
   stat: Stats,
-  raw: string,
+  raw: string | Buffer,
   hash: string,
 ): Promise<Extract<PreparedFile, { kind: 'prepared' }>> {
   const relPath = toVaultRelativePath(fullPath);
@@ -371,12 +407,19 @@ async function prepareIndexSource(
       version: hash,
       mtime: stat.mtimeMs,
       extract: (signal) =>
-        markdownDocument(
-          raw,
-          path.basename(fullPath, '.md'),
-          contextLength,
-          filter ? (body) => filter.project(body, { signal }) : undefined,
-        ),
+        typeof raw === 'string'
+          ? markdownDocument(
+              raw,
+              path.basename(fullPath, '.md'),
+              contextLength,
+              filter ? (body) => filter.project(body, { signal }) : undefined,
+            )
+          : pdfDocument(
+              raw,
+              path.parse(fullPath).name,
+              signal,
+              filter ? (text) => filter.project(text, { signal }) : undefined,
+            ),
     },
     contextLength,
   );
@@ -1090,7 +1133,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
               // here would hide unlink events for all of its former children.
               return watcherPolicy.isIgnored(rel) && watcherPolicy.isIgnored(rel + '/');
             }
-            if (!base.endsWith('.md')) return true;
+            if (!supportedDocument(base)) return true;
             return watcherPolicy.isIgnored(rel);
           },
           persistent: true,
@@ -1209,7 +1252,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
             schedulePolicyRefresh();
             return;
           }
-          if (!filePath.endsWith('.md')) return;
+          if (!supportedDocument(filePath)) return;
           handleFileChange(filePath);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1240,7 +1283,7 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
               schedulePolicyRefresh();
               return;
             }
-            if (!filePath.endsWith('.md')) return;
+            if (!supportedDocument(filePath)) return;
             const rel = toVaultRelativePath(filePath);
             if (hasIndexFailure(rel, 'delete', fileFingerprint(filePath, run))) return;
             const existing = fileDelays.get(filePath);

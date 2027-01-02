@@ -643,3 +643,36 @@ it('releases large source projections after rendering without rereading them for
     query.mockRestore();
   }
 });
+
+it('indexes a real PDF, resolves a short lexical page, reuses unchanged vectors and revokes stale pages', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { scanVault } = await import('../src/indexing/indexer.js');
+  const name = 'Кафе́ & one.PDF'.normalize('NFD');
+  const file = path.join(vault, name);
+  const pages = ['First prologue about rivers and bridges.', 'Quasar', 'Last quasar candidate.'];
+  writeFileSync(file, makePdf(...pages));
+  assert.ok(scanVault().includes(file));
+  await storage.withTestIndexRun(async (run) => {
+    const blocked = await indexFile(run, file, 512);
+    assert.ok(typeof blocked === 'object' && blocked.error.includes('OBSIDIAN_PDF_REMOTE'));
+    vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+    const [result] = await search('quasar', { mode: 'fulltext', anchors: true });
+    assert.equal(result?.page, 2);
+    assert.deepEqual(result?.pages, [3]);
+    assert.match(result.snippet, /Quasar/);
+    assert.ok(!JSON.stringify(result).includes('prologue'));
+    assert.equal((await search('quasar', { mode: 'fulltext', snippetLength: 0 }))[0]?.page, 2);
+    writeFileSync(file, makePdf('Inserted before the original document.', ...pages));
+    assert.equal((await search('quasar', { mode: 'fulltext', anchors: true }))[0]?.page, undefined);
+    embed.mockClear();
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(embed.mock.calls.flatMap((call) => call[0]).length, 1);
+    assert.equal((await search('quasar', { mode: 'fulltext' }))[0]?.page, 3);
+    writeFileSync(file, 'not a PDF');
+    assert.equal(typeof (await indexFile(run, file, 512)), 'object');
+    assert.equal((await search('quasar', { mode: 'fulltext' }))[0]?.page, undefined);
+  });
+  rmSync(file);
+});
