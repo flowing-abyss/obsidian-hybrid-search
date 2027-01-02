@@ -19,6 +19,7 @@
     "test:e2e-watcher": "vitest run --config vitest.e2e-watcher.config.ts",
     "coverage": "vitest run --coverage",
     "eval": "tsx eval/evaluate.ts",
+    "eval:bench": "tsx eval/bench.ts",
     "eval:qmd": "tsx eval/evaluate-qmd.ts",
     "eval:benchmark": "tsx eval/benchmark-speed.ts",
     "eval:compare": "tsx eval/compare.ts",

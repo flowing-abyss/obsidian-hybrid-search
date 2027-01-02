@@ -253,6 +253,23 @@ describe('paired run comparison', () => {
     expect(() => compareRuns(before, after, 'manifest')).toThrow();
   });
 
+  it('requires a fixed GTE device and weights across revisions', () => {
+    const rows = [scoreQuery(query(), [])];
+    const a = run(rows, 'rerank');
+    Object.assign(a.config, { device: 'cpu', gteHash: 'first' });
+    const b = structuredClone(a);
+    b.config.revision = 'def';
+    expect(compareRuns(a, b, 'revision').delta).toBe(0);
+    b.config.device = 'webgpu';
+    expect(() => compareRuns(a, b, 'revision')).toThrow();
+    expect(compareRuns(run(rows, 'hybrid'), a, 'mode').delta).toBe(0);
+    const bad = run(rows, 'rerank');
+    expect(() => compareRuns(run(rows, 'hybrid'), bad, 'mode')).toThrow();
+    expect(() =>
+      compareRuns(a, { ...a, config: { ...a.config, model: 'other' } }, 'model'),
+    ).toThrow();
+  });
+
   it('refuses missing, duplicate, stale and incompatible rows', () => {
     const row = scoreQuery(query(), []);
     const before = run([row], 'semantic');

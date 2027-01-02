@@ -18,14 +18,26 @@ const configSchema = z
 type Config = z.infer<typeof configSchema>;
 
 function checkConfig(a: Config, b: Config, factor: string) {
-  const fixed = ['vault', 'manifest', 'split', 'queries', 'limit'];
-  if (fixed.includes(factor) || (factor === 'queryLang' && !a.vault.startsWith('xquad-'))) {
+  for (const config of [a, b]) {
+    if (config.mode === 'rerank' && (!config.gteHash || !config.device))
+      throw new Error('Missing reranker fingerprint');
+  }
+  if (
+    !['mode', 'revision', 'queryLang'].includes(factor) ||
+    (factor === 'queryLang' && !a.vault.startsWith('xquad-'))
+  ) {
     throw new Error(`Cannot vary ${factor} in a paired comparison`);
   }
   if (!Object.hasOwn(a, factor) || !Object.hasOwn(b, factor) || a[factor] === b[factor]) {
     throw new Error(`Expected a change in ${factor}`);
   }
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (
+      factor === 'mode' &&
+      [a.mode, b.mode].includes('rerank') &&
+      ['device', 'gteHash'].includes(key)
+    )
+      continue;
     if (key !== factor && a[key] !== b[key])
       throw new Error(`Incompatible benchmark parameter ${key}`);
   }
