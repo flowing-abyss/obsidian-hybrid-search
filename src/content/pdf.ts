@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
+import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { ContentProjection } from './content-ignore.js';
 import type { ExtractedDocument, PdfSpan } from './document.js';
@@ -13,7 +15,7 @@ export function isPdf(file: string) {
 
 interface Extraction {
   title: string;
-  pages: { text: string; ocr: boolean; unreadable?: boolean }[];
+  pages: { text: string; ocr: boolean; unreadable?: boolean; unavailable?: boolean }[];
 }
 interface Raster {
   raster: Uint8Array;
@@ -21,19 +23,45 @@ interface Raster {
   height: number;
 }
 
+function localOcr() {
+  const name = process.platform === 'win32' ? 'tesseract.exe' : 'tesseract';
+  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
+    if (!path.isAbsolute(directory)) continue;
+    const candidate = path.join(directory, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Continue along PATH, excluding relative and empty entries.
+    }
+  }
+  throw Object.assign(
+    new Error('Local OCR unavailable. Install Tesseract with eng, rus and osd data on PATH.'),
+    { cause: { code: 'ENOENT' } },
+  );
+}
+
 async function recognize({ raster, width, height }: Raster, signal: AbortSignal) {
   return new Promise<string>((resolve, reject) => {
     // Tesseract accepts a PGM stream. Neither source paths nor file contents
     // are passed as process arguments or written to temporary files.
-    // eslint-disable-next-line sonarjs/no-os-command-from-path -- installed local OCR executable, constant argv and no shell
-    const child = spawn('tesseract', ['stdin', 'stdout', '-l', 'eng+rus', '--dpi', '216'], {
-      signal,
-      timeout: 30_000,
-      killSignal: 'SIGKILL',
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    const child = spawn(
+      localOcr(),
+      ['stdin', 'stdout', '-l', 'eng+rus', '--psm', '1', '--dpi', '216'],
+      {
+        signal,
+        timeout: 30_000,
+        killSignal: 'SIGKILL',
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
     let text = '';
+    let diagnostic = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (s: string) => {
+      if (diagnostic.length < 2048) diagnostic += s;
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (s: string) => {
       text += s;
@@ -42,14 +70,15 @@ async function recognize({ raster, width, height }: Raster, signal: AbortSignal)
     function failed(cause?: unknown) {
       reject(
         new Error(
-          'Local OCR failed. Install Tesseract with eng and rus data on PATH, then run ohs reindex --errors.',
+          'Local OCR failed. Install Tesseract with eng, rus and osd data on PATH, then run ohs reindex --errors.',
           { cause },
         ),
       );
     }
     child.once('error', failed);
     child.once('close', (code) => {
-      if (code === 0) resolve(text);
+      if (code === 0 && !/Error opening data file|Failed loading language/i.test(diagnostic))
+        resolve(text);
       else failed();
     });
     child.stdin.once('error', failed);
@@ -58,38 +87,59 @@ async function recognize({ raster, width, height }: Raster, signal: AbortSignal)
   });
 }
 
-export async function extractPdf(
-  data: Uint8Array,
-  signal: AbortSignal,
-  page?: number,
-  ocr = true,
-): Promise<Extraction> {
-  signal.throwIfAborted();
-  if (data.length > pdfLimit) throw new Error('PDF exceeds 192 MiB');
-  if (!Buffer.from(data.subarray(0, 1024)).includes('%PDF-')) throw new Error('Invalid PDF header');
-  const controller = new AbortController();
-  const stop = AbortSignal.any([
-    signal,
-    controller.signal,
-    AbortSignal.timeout(page ? 45_000 : 900_000),
-  ]);
+function makeWorker() {
   const worker = new Worker(
     new URL(
       import.meta.url.endsWith('.ts') ? './pdf-worker.ts' : './pdf-worker.js',
       import.meta.url,
     ),
     {
-      workerData: { data, page, recognize: ocr },
       resourceLimits: { maxOldGenerationSizeMb: 256 },
       execArgv: [],
       stdout: true,
       stderr: true,
     },
   );
-  worker.stdout.resume();
-  worker.stderr.resume();
+  // Consuming these streams would keep the idle worker's MessagePort referenced.
+  // PDFium has no application output. Keep parser diagnostics off the JSON wire.
+  return worker;
+}
+
+interface Reader {
+  worker: Worker;
+  keys: Set<string>;
+  timer?: NodeJS.Timeout;
+}
+let idle: Reader | undefined;
+
+export async function extractPdf(
+  input: Uint8Array | { key: string; load: () => Promise<Uint8Array> },
+  signal: AbortSignal,
+  page?: number,
+  ocr = true,
+): Promise<Extraction> {
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const stop = AbortSignal.any([
+    signal,
+    controller.signal,
+    AbortSignal.timeout(page ? 45_000 : 900_000),
+  ]);
+  // Only a verified, page-specific read can retain its parser. Bulk jobs
+  // have a separate lifetime and never displace a reader during indexing.
+  const key = input instanceof Uint8Array ? undefined : input.key;
+  const reader: Reader = (key && idle) || { worker: makeWorker(), keys: new Set() };
+  if (reader === idle) {
+    idle = undefined;
+    reader.worker.removeAllListeners('error');
+    reader.worker.removeAllListeners('exit');
+  }
+  const { worker } = reader;
+  clearTimeout(reader.timer);
+  worker.ref();
+  let retain = false;
   try {
-    return await new Promise<Extraction>((resolve, reject) => {
+    const result = await new Promise<Extraction & { keys: string[] }>((resolve, reject) => {
       stop.addEventListener(
         'abort',
         () => reject(new Error('PDF extraction aborted or timed out', { cause: stop.reason })),
@@ -97,18 +147,78 @@ export async function extractPdf(
       );
       worker.once('error', reject);
       worker.once('exit', () => reject(new Error('PDF extraction worker stopped unexpectedly')));
-      worker.on('message', (message: Extraction | Raster | { error: string }) => {
-        if ('error' in message) reject(new Error(message.error));
-        else if ('raster' in message)
-          void recognize(message, stop)
-            .then((text) => worker.postMessage(text))
-            .catch(reject);
-        else resolve(message);
-      });
+      let unavailable = false;
+      worker.on(
+        'message',
+        (message: (Extraction & { keys: string[] }) | Raster | { error: string }) => {
+          if ('error' in message) reject(new Error(message.error));
+          else if ('raster' in message) {
+            if (unavailable) worker.postMessage(null);
+            else
+              void recognize(message, stop)
+                .then((text) => worker.postMessage(text))
+                .catch((error: unknown) => {
+                  if (
+                    !key &&
+                    !stop.aborted &&
+                    error instanceof Error &&
+                    (error.cause as NodeJS.ErrnoException)?.code === 'ENOENT'
+                  ) {
+                    unavailable = true;
+                    worker.postMessage(null);
+                  } else
+                    reject(
+                      error instanceof Error
+                        ? error
+                        : new Error('Local OCR failed', { cause: error }),
+                    );
+                });
+          } else resolve(message);
+        },
+      );
+      const send = (data?: Uint8Array) => {
+        stop.throwIfAborted();
+        if (data) {
+          if (data.length > pdfLimit) throw new Error('PDF exceeds 192 MiB');
+          if (!Buffer.from(data.subarray(0, 1024)).includes('%PDF-'))
+            throw new Error('Invalid PDF header');
+        }
+        // Only a buffer owned by this read can be transferred.
+        const transfer =
+          key &&
+          data &&
+          data.buffer instanceof ArrayBuffer &&
+          data.byteLength === data.buffer.byteLength
+            ? [data.buffer]
+            : [];
+        worker.postMessage({ data, key, page, recognize: ocr }, transfer);
+      };
+      if (input instanceof Uint8Array) send(input);
+      else if (reader.keys.has(input.key)) send();
+      else void input.load().then(send).catch(reject);
     });
+    if (key && !idle) {
+      reader.keys = new Set(result.keys);
+      retain = true;
+    }
+    return { pages: result.pages, title: result.title };
   } finally {
     controller.abort();
-    await worker.terminate();
+    if (retain) {
+      worker.removeAllListeners('message');
+      worker.removeAllListeners('error');
+      worker.removeAllListeners('exit');
+      const release = () => {
+        if (idle !== reader) return;
+        idle = undefined;
+        void worker.terminate();
+      };
+      worker.once('error', release);
+      worker.once('exit', release);
+      worker.unref();
+      idle = reader;
+      reader.timer = setTimeout(release, 30000).unref();
+    } else await worker.terminate();
   }
 }
 
@@ -119,6 +229,12 @@ export async function pdfDocument(
   project?: (text: string) => Promise<ContentProjection>,
 ): Promise<ExtractedDocument> {
   const { title, pages } = await extractPdf(data, signal);
+  if (pages.some((p) => p.unavailable)) {
+    const message =
+      'Local OCR unavailable. Install Tesseract with eng, rus and osd data on PATH. Run ohs reindex --force to restore missing pages.';
+    if (!pages.some((p) => p.text)) throw new Error(message);
+    process.stderr.write('[PDF] Partial coverage. ' + message + '\n');
+  }
   const spans: PdfSpan[] = [];
   const strings: string[] = [];
   let offset = 0;

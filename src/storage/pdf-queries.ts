@@ -45,6 +45,7 @@ export interface PageRow {
   ocr: number;
   parts: string | null;
   source: string;
+  excerpt: string;
 }
 
 export function pdfPage(path: string, page: number) {
@@ -52,7 +53,7 @@ export function pdfPage(path: string, page: number) {
   if (!hasPages(db)) return;
   return prepareRead<PageRow>(
     db,
-    `SELECT p.*,n.hash AS source FROM pdf_pages p JOIN notes n ON p.note_id=n.id
+    `SELECT p.*,n.hash AS source,n.excerpt FROM pdf_pages p JOIN notes n ON p.note_id=n.id
  WHERE n.path=? AND p.page=?`,
   ).get(path, page);
 }

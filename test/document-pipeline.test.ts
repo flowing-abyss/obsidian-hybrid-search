@@ -736,3 +736,40 @@ it('refreshes all vectors on a forced PDF index even with the same model name', 
   });
   rmSync(file);
 });
+
+it('separates missing OCR, sparse mixed content and a blank page without external programs', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { pdfDocument } = await import('../src/content/pdf.js');
+  const { signal } = new AbortController();
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = '';
+    await assert.rejects(pdfDocument(makePdf(null), 'Scan', signal), /Tesseract/);
+    const mixed = await pdfDocument(makePdf('A readable page', null, ''), 'Mixed', signal);
+    assert.equal(mixed.text.trim(), 'A readable page');
+    assert.deepEqual(
+      mixed.pdf?.map((p) => !!p.unreadable),
+      [false, true, false],
+    );
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+  }
+});
+
+it('opens a binary once for several verified pages and invalidates on replacement', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { extractPdf } = await import('../src/content/pdf.js');
+  const load = vi.fn(() => Promise.resolve(makePdf('One', 'Two')));
+  const { signal } = new AbortController();
+  for (const [key, n, expected] of [
+    ['one', 1, 'One'],
+    ['one', 2, 'Two'],
+    ['changed', 1, 'One'],
+  ] as const) {
+    const res = await extractPdf({ key, load }, signal, n, false);
+    assert.equal(res.pages[0]?.text, expected);
+    assert.equal(res.pages.length, 1);
+  }
+  assert.equal(load.mock.calls.length, 2);
+});

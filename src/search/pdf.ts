@@ -5,10 +5,15 @@ import { digest, readDependencies, restore } from '../storage/document-text.js';
 import { pdfPage, rankedPages, type PageRow } from '../storage/pdf-queries.js';
 import { renderMatch } from '../storage/snippets.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
+import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
 
 const cache = new Map<string, string>();
 let units = 0;
 function remember(key: string, text: string) {
+  if (cache.has(key)) {
+    units -= cache.get(key)!.length;
+    cache.delete(key);
+  }
   while (cache.size >= 128 || units + text.length > 2_097_152) {
     const first = cache.keys().next().value;
     if (!first) return;
@@ -36,18 +41,30 @@ function readPage(path: string, row: PageRow, explicit: boolean) {
       row.hash,
     ]);
     let text = cache.get(key);
-    if (text === undefined || (explicit && row.ocr && !text)) {
-      const data = await files.binary(path, pdfLimit);
-      if (
-        !data ||
-        row.source !== pdfVersion + ':' + createHash('sha256').update(data).digest('hex')
-      )
-        return;
-      // The scan's source and physical page are verified. Only explicit
-      // reads pay for OCR if the indexed projection isn't in RAM.
-      if (row.ocr && !explicit) text = '';
-      else {
-        const result = await extractPdf(data, new AbortController().signal, row.page, !!row.ocr);
+    if (text === undefined || (explicit && row.ocr && text.length !== row.end - row.start)) {
+      const load = () =>
+        measureSearchStage('pdfReadAndHash', async () => {
+          const data = await files.binary(path, pdfLimit);
+          if (
+            !data ||
+            row.source !== pdfVersion + ':' + createHash('sha256').update(data).digest('hex')
+          )
+            throw new Error('PDF changed since indexing');
+          return data;
+        });
+      // For a scan only explicit reads pay for OCR. A cold result can use
+      // the part of the existing bounded excerpt on this verified page.
+      if (row.ocr && !explicit) {
+        await load();
+        text = row.excerpt.slice(row.start, row.end);
+      } else {
+        const source = {
+          key: JSON.stringify([config.vaultPath, path, fingerprint, row.source]),
+          load,
+        };
+        const result = await measureSearchStage('pdfPage', () =>
+          extractPdf(source, new AbortController().signal, row.page, !!row.ocr),
+        );
         text = restore(result.pages[0]!.text, row.parts);
         if (digest(text) !== row.hash) return;
       }
@@ -86,7 +103,9 @@ interface Candidate {
 export async function resolveEvidence(hit: Candidate) {
   if (hit.page) return;
   readDependencies()?.set(hit.path, '');
-  const lexical = hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery) : [];
+  const lexical = measureSearchStageSync('pdfLexical', () =>
+    hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery) : [],
+  );
   const page = hit.vectorPage?.page ?? lexical[0] ?? 1;
   const row = pdfPage(hit.path, page);
   if (!row) return;

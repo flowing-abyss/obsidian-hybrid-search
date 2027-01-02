@@ -1,12 +1,12 @@
 /** Original in-memory fixture, with an explicit cross-reference table. */
-export function makePdf(...pages: string[]) {
+export function makePdf(...pages: (string | null)[]) {
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => 4 + i * 2 + ' 0 R').join(' ')}] >>`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
   ];
   for (const text of pages) {
-    const stream = `BT /F1 13 Tf 32 720 Td (${text}) Tj ET`;
+    const stream = text === null ? '30 40 170 120 re f' : `BT /F1 13 Tf 32 720 Td (${text}) Tj ET`;
     objects.push(
       `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length + 2} 0 R >>`,
       `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
