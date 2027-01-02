@@ -1,6 +1,6 @@
 # Multilingual Markdown
 
-Five local vaults measure retrieval over 26,663 Markdown notes. The working split contains 700 queries. A further 900 are sealed for the final comparison in phase 1.4. XQuAD pairs translations separately. Scores are comparable within a vault and split.
+Five local vaults measure retrieval over 26,663 Markdown notes. The working split contains 700 queries. The 900 control queries were opened for the [phase 1.4 comparison](../../eval/phase-14.md). XQuAD pairs translations separately. Scores are comparable within a vault and split.
 
 | Vault         |    Notes |      Work | Held out | Source and terms                                                                                                                                                                                                                                            |
 | ------------- | -------: | --------: | -------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -14,7 +14,7 @@ Five local vaults measure retrieval over 26,663 Markdown notes. The working spli
 [checksums.json](checksums.json) pins URLs, snapshot revisions, byte counts, SHA-256 digests and usage terms. The default cache is `fixtures/multilingual/data/`. Set `--root DIR` to use a dedicated directory elsewhere.
 
 - `raw/` holds 18 data files. Initial download totals 490,410,146 bytes including 289,819,177 for MIRACL, 2,816,079 for SciFact, 195,269,139 for MLDR and 2,505,751 for XQuAD. The three working sets need 487,904,395 bytes. Model weights and isolated tooling are additional downloads.
-- Each vault contains `dataset/` with flat Markdown files and the OHS database. Siblings include `documents.json` (source, language, original ID and path), `golden-set.json` (working queries or translation pairs with original judgments), `control.json`, `manifest.json` and the local build record `index.json`. Only the working file is passed to the search worker. Integrity checks cover both splits.
+- Each vault contains `dataset/` with flat Markdown files and the OHS database. Siblings include `documents.json` (source, language, original ID and path), `golden-set.json` (working queries or translation pairs with original judgments), `control.json`, `manifest.json` and the local build record `index.json`. Only the explicit `control` run passes the held-out file to the search worker. Integrity checks cover both splits.
 - `runs/` contains dated runs. An explicit `--out DIR` must name a new directory. `environment.json` records the Git commit, committed source tree, working copy status, implementation and benchmark fingerprints, toolchain, hardware and arguments. Only a completed run has `report.json`. Detailed JSON includes external text and judgments. Keep raw inputs, generated files, databases and detailed runs local.
 
 ## Prepare the dataset
@@ -42,7 +42,7 @@ npm run eval:bench -- compare --factor mode \
   --after fixtures/multilingual/data/work/miracl-mixed-hybrid.json
 ```
 
-`quick` keeps the entire index and takes the first 20 work queries per language per set. It adds `rerank` (hybrid with GTE) and `title` (MIRACL and SciFact) to the three `work` modes `fulltext`, `semantic` and `hybrid`. Use `--set miracl|scifact|mldr` or `--mode` to narrow a run. `xquad` runs semantic and hybrid in four directions. File names use the **target vault first**, then query language and mode. No command scores the sealed split.
+`quick` keeps the entire index and takes the first 20 work queries per language per set. It adds `rerank` (hybrid with GTE) and `title` (MIRACL and SciFact) to the three `work` modes `fulltext`, `semantic` and `hybrid`. Use `--set miracl|scifact|mldr` or `--mode` to narrow a run. `xquad` runs semantic and hybrid in four directions. File names use the **target vault first**, then query language and mode. Use `npm run eval:bench -- control` to reproduce the historical held-out comparison. Keep these questions out of tuning.
 
 The runner uses local E5 and GTE with separate OHS state, strips personal vault settings and cloud model overrides, and shares the normal model file cache. The first run may download weights. `--offline` requires cached inputs, tooling and models and disables model fetches in workers, including the GPU process. `--json` prints the summary to stdout. Failures, missing queries, empty vector stages, fallback logits and mixed reranker devices invalidate runs.
 
