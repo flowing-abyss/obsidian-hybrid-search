@@ -26,13 +26,18 @@ function doc(id: string, lang = 'ru', source = 'miracl'): DocumentRef {
   return { source, id, lang, path: `${source}-${lang}-${id}.md` };
 }
 
+const head = 'a'.repeat(40);
+const revision = head + '+' + 'b'.repeat(64);
+const edited = head + '+' + 'c'.repeat(64);
 function run(rows: BenchRow[], mode: string, vault = 'miracl'): BenchRun {
   return {
     rows,
     config: {
       vault,
       mode,
-      revision: 'abc',
+      revision,
+      harness: 'd'.repeat(64),
+      indexKey: 'e'.repeat(64),
       manifest: 'fixture-v1',
       split: 'quick',
       queries: rows.length,
@@ -206,7 +211,7 @@ describe('paired run comparison', () => {
     );
     const before = run(rows, 'hybrid');
     const after = structuredClone(before);
-    after.config.revision = 'def';
+    after.config.revision = edited;
     after.rows.reverse();
     after.rows[0]!.judgments.reverse();
     expect(compareRuns(before, after, 'revision')).toMatchObject({ delta: 0, ci95: [0, 0] });
@@ -253,12 +258,41 @@ describe('paired run comparison', () => {
     expect(() => compareRuns(before, after, 'manifest')).toThrow();
   });
 
+  it('rejects Git-only identities even if both files predate source fingerprints', () => {
+    const rows = [scoreQuery(query(), [])];
+    const a = run(rows, 'hybrid');
+    const b = run(rows, 'semantic');
+    a.config.revision = b.config.revision = head;
+    expect(() => compareRuns(a, b, 'mode')).toThrow();
+    b.config.revision = edited;
+    expect(() => compareRuns(a, b, 'mode')).toThrow();
+  });
+
+  it('allows local revisions only with a fixed index, evaluator and mode', () => {
+    const rows = [scoreQuery(query(), [])];
+    const a = run(rows, 'hybrid');
+    const b = run(rows, 'semantic');
+    b.config.revision = edited;
+    expect(() => compareRuns(a, b, 'mode')).toThrow(/revision/);
+    b.config.mode = 'hybrid';
+    expect(compareRuns(a, b, 'revision').delta).toBe(0);
+    for (const key of ['indexKey', 'harness']) {
+      const change = structuredClone(b);
+      change.config[key] = 'f'.repeat(64);
+      expect(() => compareRuns(a, change, 'revision')).toThrow(key);
+      delete change.config[key];
+      delete a.config[key];
+      expect(() => compareRuns(a, change, 'revision')).toThrow();
+      a.config[key] = b.config[key]!;
+    }
+  });
+
   it('requires a fixed GTE device and weights across revisions', () => {
     const rows = [scoreQuery(query(), [])];
     const a = run(rows, 'rerank');
     Object.assign(a.config, { device: 'cpu', gteHash: 'first' });
     const b = structuredClone(a);
-    b.config.revision = 'def';
+    b.config.revision = edited;
     expect(compareRuns(a, b, 'revision').delta).toBe(0);
     b.config.device = 'webgpu';
     expect(() => compareRuns(a, b, 'revision')).toThrow();

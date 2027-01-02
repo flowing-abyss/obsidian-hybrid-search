@@ -12,7 +12,11 @@ const configSchema = z
     limit: z.literal(10),
     queryLang: z.enum(['mixed', 'ru', 'en']),
     mode: required,
-    revision: required,
+    revision: z
+      .string()
+      .regex(/^[\da-f]{40}\+[\da-f]{64}$/, 'Missing source fingerprint. Rerun both benchmarks.'),
+    harness: z.string().regex(/^[\da-f]{64}$/),
+    indexKey: z.string().regex(/^[\da-f]{64}$/),
   })
   .catchall(z.union([z.string(), z.number(), z.boolean()]));
 type Config = z.infer<typeof configSchema>;

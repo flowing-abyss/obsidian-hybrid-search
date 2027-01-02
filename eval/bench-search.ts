@@ -13,11 +13,13 @@ import { search, type SearchResult } from '../src/search/searcher.js';
 import { closeDb, getDbVersion, openDb } from '../src/storage/db.js';
 import { bumpIndexVersion } from '../src/storage/index-state.js';
 import { checkCli } from './bench/cli.js';
+import { matchesIndex, workerSource } from './bench/identity.js';
 import { scoreQuery, summarize, type BenchQuery } from './bench/metrics.js';
 import {
   E5,
   GTE,
   modelDigest,
+  nodeEntry,
   parseCatalog,
   readJson,
   requireVault,
@@ -28,7 +30,7 @@ import {
 } from './bench/runtime.js';
 import { watchSearchSql } from './bench/sql.js';
 
-const [split, mode, language, revision] = process.argv.slice(2);
+const [split, mode, language, commit] = process.argv.slice(2);
 assert(split && ['quick', 'work', 'xquad', 'load'].includes(split));
 assert(
   mode === 'title' ||
@@ -37,7 +39,10 @@ assert(
     mode === 'fulltext' ||
     mode === 'rerank',
 );
-assert(language && revision);
+assert(language && commit && /^[\da-f]{40}$/.test(commit));
+const source = workerSource();
+const { implementation, harness } = source;
+const revision = commit + '+' + implementation;
 const vault = config.vaultPath;
 requireVault(vault);
 const dir = path.dirname(vault);
@@ -57,6 +62,10 @@ const index = readJson<{
 }>(path.join(dir, 'index.json'));
 assert.equal(index.manifest, sha(readFileSync(path.join(dir, 'manifest.json'))));
 assert.equal(index.docs, catalog.size);
+assert(
+  matchesIndex(source, index.key, index.manifest, index.modelHash),
+  'Index does not match the benchmark implementation',
+);
 const all = readJson<BenchQuery[]>(path.join(dir, 'golden-set.json'));
 const queries = selectQueries(all, split, language);
 const options = {
@@ -141,7 +150,7 @@ function cli(q: BenchQuery, expected: SearchResult[]) {
     [
       '--import',
       rssPreload,
-      'dist/src/cli.js',
+      ...nodeEntry(),
       'search',
       '--json',
       '--mode',
@@ -240,6 +249,7 @@ try {
         mode,
         queryLang: language,
         revision,
+        harness,
         limit: 10,
         anchors: options.anchors,
         snippetLength: options.snippetLength,

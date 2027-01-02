@@ -1,15 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import {
-  createReadStream,
-  existsSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
+import { createReadStream, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { BenchQuery } from './metrics.js';
 
 export const E5 = 'Xenova/multilingual-e5-small';
@@ -29,7 +23,7 @@ export function benchEnv(vault: string, source = process.env, offline = false): 
   const env = { ...source };
   for (const k of Object.keys(env))
     if (
-      /^(OBSIDIAN_|OPENAI_|LOCAL_EMBEDDING_|RERANKER_|HF_|HUGGING_FACE_|NODE_OPTIONS$|VAULT_PATH$)/i.test(
+      /^(OBSIDIAN_|OPENAI_|LOCAL_EMBEDDING_|RERANKER_|HF_|HUGGING_FACE_|TSX_|NODE_OPTIONS$|VAULT_PATH$)/i.test(
         k,
       )
     )
@@ -44,6 +38,17 @@ export function benchEnv(vault: string, source = process.env, offline = false): 
     XDG_CACHE_HOME: path.join(path.dirname(vault), '.local'),
     ...(offline ? { NODE_OPTIONS: guard, HF_HUB_OFFLINE: '1' } : {}),
   };
+}
+
+export function nodeEntry(
+  file = fileURLToPath(
+    new URL(
+      '../../src/cli.' + (import.meta.filename.endsWith('.ts') ? 'ts' : 'js'),
+      import.meta.url,
+    ),
+  ),
+) {
+  return file.endsWith('.ts') ? ['--import', import.meta.resolve('tsx'), file] : [file];
 }
 
 export function readJson<T>(file: string): T {
@@ -115,18 +120,4 @@ export function parseCatalog(dataset: string) {
   assert.equal(catalog.size, files.length);
   assert(files.every((doc) => /^d-[0-9a-f]{64}\.md$/.test(doc.path)));
   return catalog;
-}
-
-export function indexerFingerprint() {
-  const digest = createHash('sha256')
-    .update(JSON.stringify([process.platform, process.arch, process.version]))
-    .update(readFileSync('package-lock.json'));
-  for (const name of readdirSync('src', { recursive: true, encoding: 'utf8' }).sort((a, b) =>
-    Buffer.compare(Buffer.from(a), Buffer.from(b)),
-  )) {
-    const normalized = name.replaceAll('\\', '/');
-    if (!normalized.endsWith('.ts') || /^(search|transports)\//.test(normalized)) continue;
-    digest.update(normalized).update(readFileSync(path.join('src', name)));
-  }
-  return digest.digest('hex');
 }

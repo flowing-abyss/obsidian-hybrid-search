@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { SearchOptions, SearchResult } from '../../src/search/searcher.js';
 
 import { cliDiagnostics } from './cli.js';
-import { benchEnv, E5, rssPreload, timing } from './runtime.js';
+import { benchEnv, E5, nodeEntry, rssPreload, timing } from './runtime.js';
 
 interface Target {
   heading: string;
@@ -326,7 +326,7 @@ function child(vault: string, args: string[], cli = false) {
     },
     true,
   );
-  const entry = cli ? [path.resolve('dist/src/cli.js')] : ['--import', 'tsx', import.meta.filename];
+  const entry = nodeEntry(cli ? undefined : import.meta.filename);
   const t = performance.now();
   const result = spawnSync(process.execPath, ['--import', rssPreload, ...entry, ...args], {
     cwd: cli ? vault : process.cwd(),
@@ -426,7 +426,7 @@ function runCorpus(corpus: Corpus) {
   }
 }
 
-export function runProbes() {
+function runProbes() {
   return {
     osCache: 'uncontrolled',
     sequence:

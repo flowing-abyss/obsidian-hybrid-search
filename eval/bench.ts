@@ -6,9 +6,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { updateBatch, type IndexStats } from './bench/batch.js';
 import { compareRuns } from './bench/compare.js';
+import { capture, inputs, withSnapshot } from './bench/identity.js';
 import type { BenchRun } from './bench/metrics.js';
-import { runProbes } from './bench/probes.js';
-import { benchEnv, indexerFingerprint, readJson, save, sha } from './bench/runtime.js';
+import { benchEnv, readJson, save, sha } from './bench/runtime.js';
 
 const { values: flags, positionals } = parseArgs({
   allowPositionals: true,
@@ -77,14 +77,34 @@ function git(...args: string[]) {
   // eslint-disable-next-line sonarjs/no-os-command-from-path -- Git is a project prerequisite.
   return execFileSync('git', args, { encoding: 'utf8' }).trim();
 }
-const revision = git('rev-parse', 'HEAD');
-const indexer = indexerFingerprint();
+const commit = git('rev-parse', 'HEAD');
+const source = capture();
+const { implementation, indexer, harness } = source;
+const revision = commit + '+' + implementation;
+const compiled = action === 'load' || action === 'probes';
+let cwd = process.cwd();
 const pkg = readJson<{ packages: Record<string, { version: string }> }>('package-lock.json');
 const metadata = {
   stamp,
   revision,
   indexer,
-  tree: git('rev-parse', 'HEAD:src'),
+  commit,
+  committedTree: git('rev-parse', commit + ':src'),
+  implementation,
+  harness,
+  dirty: Boolean(
+    git(
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--ignored=matching',
+      '--',
+      ...inputs,
+      ':!**/__pycache__/**',
+      ':!**/.DS_Store',
+    ),
+  ),
+  compiled,
   environment: {
     node: process.version,
     npm: process.env.npm_config_user_agent,
@@ -110,6 +130,7 @@ const report: Record<string, unknown> = { out };
 
 function child<T>(cmd: string, args: string[], vault: string) {
   const result = spawnSync(cmd, args, {
+    cwd,
     encoding: 'utf8',
     env: args.includes('eval/bench/prepare.py')
       ? { ...benchEnv(vault), XDG_CACHE_HOME: process.env.XDG_CACHE_HOME }
@@ -123,17 +144,20 @@ function child<T>(cmd: string, args: string[], vault: string) {
   return JSON.parse(result.stdout) as T;
 }
 function worker<T>(name: string, vault: string, ...args: string[]) {
-  return child<T>(
+  const entry = compiled
+    ? ['dist/eval/bench-' + name + '.js']
+    : ['--import', 'tsx', 'eval/bench-' + name + '.ts'];
+  const result = child<T>(
     process.execPath,
-    [
-      '--import',
-      'tsx',
-      'eval/bench-' + name + '.ts',
-      ...args,
-      ...(flags.offline ? ['--offline'] : []),
-    ],
+    [...entry, ...args, ...(flags.offline ? ['--offline'] : [])],
     vault,
   );
+  if (name === 'search') {
+    const { config } = result as BenchRun;
+    assert.equal(config.revision, revision, 'Search implementation changed');
+    assert.equal(config.harness, harness, 'Benchmark implementation changed');
+  }
+  return result;
 }
 function index(vault: string, operation: string) {
   return worker<IndexStats>('index', vault, operation, indexer);
@@ -176,7 +200,7 @@ function measure(name: string, vault: string, titled: number) {
         action!,
         mode,
         lang,
-        revision,
+        commit,
       );
       save(path.join(out, file + '.json'), run);
       report[file] = { ...run.summary, peakRssKiB: run.peakRssKiB };
@@ -197,7 +221,7 @@ function load(vault: string, name: string) {
       repeat: { p50: number; p95: number };
       cli: { observations: number[] };
       peakRssKiB: number;
-    }>('search', vault, 'load', 'hybrid', lang, revision, ...(anchors ? ['--anchors'] : []));
+    }>('search', vault, 'load', 'hybrid', lang, commit, ...(anchors ? ['--anchors'] : []));
     save(path.join(out, file + '.json'), run);
     const pair = (sample: { p50: number; p95: number }) => ({ p50: sample.p50, p95: sample.p95 });
     report[file] = {
@@ -240,22 +264,31 @@ function runCorpus(source: string) {
     else if (action !== 'index') measure(name, vault, parsed.titled);
   }
 }
-if (action === 'compare') {
-  assert(
-    flags.before && flags.after && flags.factor,
-    'compare requires --before, --after and --factor',
-  );
-  compare(readJson(flags.before), readJson(flags.after), flags.factor, 'comparison');
-} else if (action === 'probes') {
-  report.probes = runProbes();
-} else {
-  const choices = action === 'xquad' ? ['xquad'] : ['miracl', 'scifact', 'mldr'];
-  if (['check', 'prepare', 'index'].includes(action)) choices.push('xquad');
-  assert(set === 'all' || choices.includes(set), 'Use xquad for the translation diagnostic');
-  for (const source of set === 'all' ? choices : [set]) {
-    if (source === 'mldr' && flags.mode === 'title') continue;
-    runCorpus(source);
+function run(directory: string) {
+  cwd = directory;
+  if (action === 'compare') {
+    assert(
+      flags.before && flags.after && flags.factor,
+      'compare requires --before, --after and --factor',
+    );
+    compare(readJson(flags.before), readJson(flags.after), flags.factor, 'comparison');
+  } else if (action === 'probes') {
+    report.probes = child(
+      process.execPath,
+      ['dist/eval/bench/probes.js'],
+      path.join(root, 'dataset'),
+    );
+  } else {
+    const choices = action === 'xquad' ? ['xquad'] : ['miracl', 'scifact', 'mldr'];
+    if (['check', 'prepare', 'index'].includes(action!)) choices.push('xquad');
+    assert(set === 'all' || choices.includes(set), 'Use xquad for the translation diagnostic');
+    for (const source of set === 'all' ? choices : [set]) {
+      if (source === 'mldr' && flags.mode === 'title') continue;
+      runCorpus(source);
+    }
   }
 }
+if (action === 'compare') run(cwd);
+else withSnapshot(source, compiled, run);
 save(path.join(out, 'report.json'), report);
 console.log(flags.json ? JSON.stringify(report) : 'Results in ' + out);

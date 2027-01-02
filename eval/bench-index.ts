@@ -17,6 +17,7 @@ import {
   getStoredModel,
   openDb,
 } from '../src/storage/db.js';
+import { matchesIndex, workerSource } from './bench/identity.js';
 import {
   dbFile,
   E5,
@@ -137,7 +138,9 @@ async function run() {
       titled: files.filter(checkParser).length,
       peakRssKiB: process.resourceUsage().maxRSS,
     };
-  const indexer = process.argv[3]!;
+  const source = workerSource();
+  const { indexer } = source;
+  assert.equal(indexer, process.argv[3], 'Index implementation changed');
   const previous =
     action === 'ensure' && existsSync(record) && existsSync(dbPath)
       ? readJson<{ key: string; generation: number; digest: string }>(record)
@@ -150,7 +153,7 @@ async function run() {
     const reused = !!(
       previous &&
       cachedWeights &&
-      previous.key === indexFingerprint(manifest, cachedWeights, indexer) &&
+      matchesIndex(source, previous.key, manifest, cachedWeights) &&
       previous.generation === getDbVersion()
     );
     const start = performance.now();
@@ -188,6 +191,7 @@ async function run() {
       manifest,
     };
     if (!reused) save(record, result);
+    else if (previous.key !== key) save(record, { ...previous, key });
     return result;
   } finally {
     closeDb();
