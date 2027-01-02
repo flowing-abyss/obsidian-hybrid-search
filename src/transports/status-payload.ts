@@ -35,7 +35,8 @@ export function buildStatusPayload({
       running: indexingStatus.isRunning,
       processed: indexingStatus.processed,
       total: indexingStatus.total,
-      remaining: indexingStatus.queued,
+      // A watcher removes a batch from its queue before extracting the PDFs.
+      remaining: Math.max(indexingStatus.queued, indexingStatus.total - indexingStatus.processed),
       ...(stats.failedChunks || stats.failedIndexing ? { retry: 'ohs reindex --errors' } : {}),
     },
     chunks: stats.chunks,

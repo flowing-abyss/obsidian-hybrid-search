@@ -11,6 +11,7 @@ process.env.OBSIDIAN_VAULT_PATH = vault;
 const db = await import('./helpers/owned-storage.js');
 const embedder = await import('../src/inference/embedder.js');
 const policy = await import('../src/indexing/chunk-policy.js');
+const indexer = await import('../src/indexing/indexer.js');
 const { buildStatusPayload } = await import('../src/transports/status-payload.js');
 const { createMcpRuntime, createMcpServer, closeMcpRuntime } =
   await import('../src/transports/mcp-runtime.js');
@@ -44,6 +45,18 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(vault, { recursive: true, force: true });
+});
+
+it('counts files inside the active batch without changing pending queue semantics', () => {
+  vi.spyOn(indexer, 'getIndexingStatus').mockReturnValue({
+    queued: 0,
+    total: 24,
+    processed: 23,
+    isRunning: true,
+  });
+  const status = buildStatusPayload({ contextLength: 8192, version: 'test' });
+  assert.equal(status.pending, 0);
+  assert.deepEqual(status.indexing, { running: true, total: 24, processed: 23, remaining: 1 });
 });
 
 it('reports unknown chunk size on an empty index without a configuration notice', () => {
