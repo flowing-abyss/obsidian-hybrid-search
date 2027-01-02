@@ -1,12 +1,10 @@
-import { spawn } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
-import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { ContentProjection } from './content-ignore.js';
-import type { ExtractedDocument, PdfSpan } from './document.js';
+import type { ExtractedDocument, PdfMark, PdfSpan } from './document.js';
 import { projectionParts } from './document.js';
+import { recognize, type Raster } from './ocr.js';
 
-export const pdfVersion = 'pdfium-3.0.1-tess-v1';
+export const pdfVersion = 'pdfium-3.0.1-tess7-annotations-v2';
 export const pdfLimit = 192 * 1024 * 1024;
 
 export function isPdf(file: string) {
@@ -15,84 +13,14 @@ export function isPdf(file: string) {
 
 interface Extraction {
   title: string;
-  pages: { text: string; ocr: boolean; unreadable?: boolean; unavailable?: boolean }[];
+  pages: {
+    marks?: PdfMark[];
+    text: string;
+    ocr: boolean;
+    unreadable?: boolean;
+    unavailable?: boolean;
+  }[];
 }
-interface Raster {
-  raster: Uint8Array;
-  width: number;
-  height: number;
-}
-
-function localOcr() {
-  const name = process.platform === 'win32' ? 'tesseract.exe' : 'tesseract';
-  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
-    if (!path.isAbsolute(directory)) continue;
-    const candidate = path.join(directory, name);
-    try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      // Continue along PATH, excluding relative and empty entries.
-    }
-  }
-  throw Object.assign(
-    new Error('Local OCR unavailable. Install Tesseract with eng, rus and osd data on PATH.'),
-    { cause: { code: 'ENOENT' } },
-  );
-}
-
-async function recognize({ raster, width, height }: Raster, signal: AbortSignal) {
-  return new Promise<string>((resolve, reject) => {
-    // Tesseract accepts a PGM stream. Neither source paths nor file contents
-    // are passed as process arguments or written to temporary files.
-    const child = spawn(
-      localOcr(),
-      ['stdin', 'stdout', '-l', 'eng+rus', '--psm', '1', '--dpi', '216'],
-      {
-        signal,
-        timeout: 30_000,
-        killSignal: 'SIGKILL',
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      },
-    );
-    let text = '';
-    let diagnostic = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (s: string) => {
-      if (diagnostic.length < 2048) diagnostic += s;
-    });
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (s: string) => {
-      text += s;
-      if (text.length > 256_000) child.kill('SIGKILL');
-    });
-    function failed(cause?: unknown) {
-      reject(
-        new Error(
-          'Local OCR failed. Install Tesseract with eng, rus and osd data on PATH, then run ohs reindex --errors.',
-          { cause },
-        ),
-      );
-    }
-    child.once('error', failed);
-    // Language loading can fail while a large raster is still in the pipe.
-    // Wait for stderr to drain before classifying a premature close.
-    let pipeError: Error | undefined;
-    child.stdin.once('error', (error) => {
-      pipeError = error;
-    });
-    child.once('close', (code) => {
-      if (/Error opening data file|Failed loading language/i.test(diagnostic))
-        failed({ code: 'ENOENT' });
-      else if (code === 0 && !pipeError) resolve(text);
-      else failed(pipeError);
-    });
-    child.stdin.write(`P5\n${width} ${height}\n255\n`);
-    child.stdin.end(raster);
-  });
-}
-
 function makeWorker() {
   const worker = new Worker(
     new URL(
@@ -237,7 +165,7 @@ export async function pdfDocument(
   const { title, pages } = await extractPdf(data, signal);
   if (pages.some((p) => p.unavailable)) {
     const message =
-      'Local OCR unavailable. Install Tesseract with eng, rus and osd data on PATH. Run ohs reindex --force to restore missing pages.';
+      'Local OCR unavailable. Check the OHS installation. Retry with ohs reindex --errors.';
     if (!pages.some((p) => p.text)) throw new Error(message);
     process.stderr.write('[PDF] Partial coverage. ' + message + '\n');
   }
@@ -251,6 +179,9 @@ export async function pdfDocument(
     spans.push({
       start: offset,
       end: offset + text.length,
+      // Ranges are local to the unfiltered page. Never attach a shifted
+      // annotation to an unrelated excerpt after content exclusions.
+      ...(text === page.text && page.marks?.length ? { marks: page.marks } : {}),
       ocr: page.ocr,
       unreadable: page.unreadable,
       parts: projectionParts(projection),
@@ -260,7 +191,9 @@ export async function pdfDocument(
   }
   const text = strings.join('\n');
   if (!text.trim() && spans.some((p) => p.unreadable))
-    throw new Error('Local OCR found no readable text. Check the scan and language data.');
+    throw new Error(
+      'Tesseract found no readable text. Check the scan and retry with ohs reindex --errors.',
+    );
   return {
     title: title || name,
     text,

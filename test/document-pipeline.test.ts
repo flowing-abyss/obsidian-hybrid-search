@@ -998,3 +998,125 @@ it('distinguishes an unreadable scan from a white page on an explicit read', asy
     rmSync(file);
   }
 });
+
+it('ranks distinct locations in one exact document and restricts format before top K', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  const within = 'Книги/étude.pdf';
+  mkdirSync(path.join(vault, 'Книги'), { recursive: true });
+  writeFileSync(
+    path.join(vault, within.normalize('NFD')),
+    makePdf('ice evidence north', 'cats and dogs', 'south evidence ice'),
+  );
+  writeFileSync(
+    path.join(vault, 'memo.md'),
+    '# First\nThe ice evidence was clear.\n\n# Second\n' +
+      'A separate passage about the evidence. '.repeat(16),
+  );
+  await storage.withTestIndexRun(async (run) => {
+    for (const file of [within, 'memo.md'])
+      assert.equal(await indexFile(run, path.join(vault, file.normalize('NFD')), 512), 'indexed');
+  });
+  const mode = 'fulltext';
+  for (const ext of ['md', 'pdf'] as const)
+    assert.ok((await search('evidence', { mode, ext, limit: 1 }))[0]?.path.endsWith('.' + ext));
+  const hits = await search('evidence', { mode, within });
+  assert.deepEqual(
+    hits.map((h) => h.page).sort((a, b) => a! - b!),
+    [1, 3],
+  );
+  assert.ok(
+    hits.every((h) => h.path === within.normalize('NFD') && h.snippet.includes('evidence')),
+  );
+  const notes = await search('evidence', { mode, within: 'memo.md' });
+  assert.ok(notes.length >= 2 && notes.every((h) => h.previewAnchors?.[0]));
+  for (const file of ['étude.pdf', '../' + within, '', '/memo.md'])
+    await assert.rejects(search('evidence', { mode, within: file }));
+});
+
+it('indexes a large scan below a selectable header with local WASM, without a PATH or CDN', async () => {
+  const { PDFDocument, PDFName, PDFString } = await import('pdf-lib');
+  const { PDFiumLibrary } = await import('@hyzyla/pdfium');
+  const input = await PDFDocument.create();
+  const surface = input.addPage([480, 600]);
+  for (const [index, line] of [
+    'This is a scanned reference.',
+    'Reference QUARTZ 7319',
+    'The buyer must send notice.',
+    'Delivery within seven days.',
+  ].entries())
+    surface.drawText(line, { size: 23, x: 33, y: 495 - 60 * index });
+  const lib = await PDFiumLibrary.init();
+  const doc = await lib.loadDocument(await input.save());
+  const source = doc.getPage(0);
+  const { data, width, height } = await source.render({
+    scale: 2,
+    colorSpace: 'Gray',
+    renderFormFields: false,
+  });
+  const pdf = await PDFDocument.create();
+  const image = pdf.context.register(
+    pdf.context.flateStream(data, {
+      Type: 'XObject',
+      Subtype: 'Image',
+      ColorSpace: 'DeviceGray',
+      BitsPerComponent: 8,
+      Width: width,
+      Height: height,
+    }),
+  );
+  source.close();
+  doc.destroy();
+  lib.destroy();
+  const header = 'North Harbor Consolidated Annual Report for the period ending in December 2024';
+  for (let i = 0; i < 2; i++) {
+    const page = pdf.addPage([500, 680]);
+    if (i) page.drawText(header, { size: 10, x: 18, y: 650 });
+    page.node.setXObject(PDFName.of('Scan'), image);
+    page.node.addContentStream(
+      pdf.context.register(pdf.context.flateStream('q 480 0 0 600 10 5 cm /Scan Do Q')),
+    );
+  }
+  const page = pdf.addPage([500, 680]);
+  page.drawText('An ordinary digital page without the keyword.');
+  const memo = pdf.context.register(
+    pdf.context.obj({
+      Type: 'Annot',
+      Subtype: 'Text',
+      Rect: [30, 120, 45, 140],
+      Contents: PDFString.of('Reader note JUNIPER 3970'),
+    }),
+  );
+  page.node.addAnnot(memo);
+  const file = path.join(vault, 'Mixed.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  const { readDocuments } = await import('../src/search/searcher.js');
+  const { pdfCoverage } = await import('../src/storage/pdf-queries.js');
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = '';
+    writeFileSync(file, await pdf.save());
+    await storage.withTestIndexRun(async (run) => {
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+      const mode = 'fulltext',
+        within = 'Mixed.pdf';
+      const rows = await search('QUARTZ 7319', { mode, within });
+      assert.deepEqual(new Set(rows.map((r) => r.page)), new Set([1, 2]));
+      assert.match(rows.find((r) => r.page === 2)!.snippet, /QUARTZ 7319/);
+      const read = await readDocuments([within], { page: 2 });
+      assert.equal(JSON.stringify(read).split('North Harbor').length, 2);
+      assert.equal(JSON.stringify(pdfCoverage()).includes('"ocr_pages":2'), true);
+      const [hit] = await search('JUNIPER', { mode });
+      assert.equal(hit?.page, 3);
+      assert.equal(hit?.annotation, String(memo.objectNumber) + 'R');
+      assert.equal((await search('ordinary', { mode }))[0]?.annotation, undefined);
+      page.node.removeAnnot(memo);
+      writeFileSync(file, await pdf.save());
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+      assert.deepEqual(await search('JUNIPER', { mode }), []);
+    });
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+  }
+}, 30000);

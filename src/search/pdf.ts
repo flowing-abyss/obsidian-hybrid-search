@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
+import type { PdfMark } from '../content/document.js';
 import { extractPdf, pdfLimit, pdfVersion } from '../content/pdf.js';
 import { config } from '../runtime/config.js';
 import { digest, readDependencies, restore } from '../storage/document-text.js';
@@ -54,9 +56,11 @@ function readPage(path: string, row: PageRow, explicit: boolean, preview = true)
             throw new Error('PDF changed since indexing');
           return data;
         });
-      // For a scan only explicit reads pay for OCR. A cold result can use
-      // the part of the existing bounded excerpt on this verified page.
-      if (!preview || (row.ocr && !explicit)) {
+      if (preview && row.ocr && row.recognized) {
+        if (!verified.has(sourceKey)) await load();
+        text = inflateRawSync(row.recognized, { maxOutputLength: 1_048_576 }).toString('utf8');
+        if (digest(text) !== row.hash) return;
+      } else if (!preview || (row.ocr && !explicit)) {
         if (!verified.has(sourceKey)) await load();
         text = row.excerpt.slice(row.start, row.end);
       } else {
@@ -103,6 +107,7 @@ export async function readPdf(path: string, page: number) {
 }
 
 interface Candidate {
+  annotation?: string;
   path: string;
   snippet: string;
   hit?: { heading: number; start: number; end: number; offset: number };
@@ -113,16 +118,19 @@ interface Candidate {
   vectorPage?: { page: number; start: number; end: number };
 }
 
-export async function resolveEvidence(hit: Candidate, preview = true) {
+export async function resolveEvidence(hit: Candidate, preview = true, pinned?: number) {
   if (hit.page) return;
   readDependencies()?.set(hit.path, '');
   const lexical = measureSearchStageSync('pdfLexical', () =>
-    hit.pdfQuery ? rankedPages(hit.path, hit.pdfQuery.expression) : [],
+    hit.pdfQuery ? (pinned ? [pinned] : rankedPages(hit.path, hit.pdfQuery.expression)) : [],
   );
   // Isolated word matches in questions often point to the introduction.
   // Prefer semantic evidence unless a unique contiguous phrase matched.
-  const verbatim = hit.pdfQuery?.verbatim ? lexical[0] : undefined;
-  const page = verbatim ?? hit.vectorPage?.page ?? lexical[0] ?? 1;
+  const onlyTerm =
+    lexical.length === 1 && hit.pdfQuery && !hit.pdfQuery.expression.includes(' OR ');
+  const marked = onlyTerm && pdfPage(hit.path, lexical[0]!)?.marks;
+  const verbatim = hit.pdfQuery?.verbatim || marked ? lexical[0] : undefined;
+  const page = pinned ?? verbatim ?? hit.vectorPage?.page ?? lexical[0] ?? 1;
   const row = pdfPage(hit.path, page);
   if (!row) return;
   const text = await readPage(hit.path, row, false, preview);
@@ -152,7 +160,13 @@ export async function resolveEvidence(hit: Candidate, preview = true) {
       start,
       end,
       64,
+      !!row.marks,
     );
+    if (row.marks && match.offset >= 0) {
+      const marks = JSON.parse(row.marks) as PdfMark[];
+      const relevant = marks.filter((m) => m.start <= match.offset && m.end > match.offset);
+      if (relevant.length === 1 && relevant[0]?.id) hit.annotation = relevant[0].id;
+    }
     if (match.snippet) {
       const first = match.snippet.indexOf(start);
       const last = match.snippet.indexOf(end);

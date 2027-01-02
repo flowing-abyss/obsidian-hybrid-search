@@ -211,6 +211,8 @@ async function callSearchTool(a: Record<string, unknown>): Promise<McpToolResult
   try {
     results = await search(inputStr, {
       mode: searchArgs.mode,
+      ...(searchArgs.within !== undefined && { within: searchArgs.within }),
+      ...(searchArgs.ext !== undefined && { ext: searchArgs.ext }),
       pdf: searchArgs.pdf === true,
       scope,
       limit: searchArgs.limit,
@@ -444,6 +446,11 @@ export function createMcpServer(runtime: McpRuntime): Server {
                 'Enable cross-encoder reranking after hybrid retrieval for better ordering when result precision matters. Adds latency and downloads/caches a ~570MB model on first use. ' +
                 'Only applies to hybrid mode; do not use for exact title, alias, or keyword lookups. Default: false.',
             },
+            ext: {
+              type: 'string',
+              enum: ['md', 'pdf'],
+              description: 'Restrict format before applying limit.',
+            },
             pdf: {
               type: 'boolean',
               description:
@@ -458,6 +465,23 @@ export function createMcpServer(runtime: McpRuntime): Server {
                 'Use when building a UI that renders the note and needs to scroll to the matched region. ' +
                 'Default: false.',
             },
+          },
+        },
+      },
+      {
+        name: toolName('search_within'),
+        description:
+          'Rank distinct passages in one exact vault-relative path. Set pdf to true for PDF pages.',
+        inputSchema: {
+          type: 'object',
+          required: ['query', 'within'],
+          properties: {
+            query: { type: 'string' },
+            within: { type: 'string' },
+            pdf: { type: 'boolean' },
+            mode: { type: 'string', enum: ['hybrid', 'semantic', 'fulltext'] },
+            limit: { type: 'integer' },
+            snippet_length: { type: 'integer' },
           },
         },
       },
@@ -544,6 +568,10 @@ export function createMcpServer(runtime: McpRuntime): Server {
       const a: Record<string, unknown> = args ?? {};
 
       try {
+        if (isTool(name, 'search_within')) {
+          if (!a.within) return validationErrorResult('Missing document path');
+          return await callSearchTool(a);
+        }
         if (isTool(name, 'search')) {
           return await callSearchTool(a);
         }

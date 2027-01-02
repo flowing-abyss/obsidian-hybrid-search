@@ -264,7 +264,7 @@ describe('modern MCP HTTP', () => {
     assert.equal(tools.response.status, 200);
     assert.deepEqual(
       tools.reply.result?.tools?.map((tool) => tool.name),
-      ['search', 'reindex', 'status', 'read'],
+      ['search', 'search_within', 'reindex', 'status', 'read'],
     );
     assert.equal(tools.response.headers.get('mcp-session-id'), null);
   });
@@ -295,7 +295,7 @@ describe('modern MCP HTTP', () => {
     const listed = await modernRequest('tools/list');
     assert.deepEqual(
       listed.reply.result?.tools?.map((tool) => tool.name),
-      ['work_search', 'work_reindex', 'work_status', 'work_read'],
+      ['work_search', 'work_search_within', 'work_reindex', 'work_status', 'work_read'],
     );
     const reads = await Promise.all(
       Array.from({ length: 12 }, (_, index) =>
@@ -337,7 +337,7 @@ describe('modern MCP HTTP', () => {
       }),
     );
     try {
-      assert.equal((await legacy.listTools()).tools.length, 4);
+      assert.equal((await legacy.listTools()).tools.length, 5);
     } finally {
       await legacy.close();
     }

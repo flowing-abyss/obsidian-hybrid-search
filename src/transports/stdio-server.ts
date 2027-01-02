@@ -50,7 +50,7 @@ export async function handleStdioLine(
         writeLine(JSON.stringify({ id, error: 'Invalid stdio request: action must be a string' }));
         return;
       }
-      if (raw.action !== 'search' && raw.action !== 'status') {
+      if (raw.action !== 'search' && raw.action !== 'within' && raw.action !== 'status') {
         writeLine(JSON.stringify({ id, error: `unknown action: ${raw.action}` }));
         return;
       }
@@ -81,6 +81,8 @@ export async function handleStdioLine(
 
     const req = parsed.data;
     const options = normalizeSearchOptions(req.options);
+    if (isRecord(raw) && raw.action === 'within' && !options.within)
+      throw new Error('Missing document path');
     const results = await searchFn(req.query, options);
     writeLine(
       JSON.stringify({
@@ -100,6 +102,8 @@ function normalizeSearchOptions(rawOptions: SearchOptionsBoundary | undefined): 
   }
 
   const options: SearchOptions = {};
+  if (rawOptions.ext !== undefined) options.ext = rawOptions.ext;
+  if (rawOptions.within !== undefined) options.within = rawOptions.within;
   if (rawOptions.pdf !== undefined) options.pdf = rawOptions.pdf;
   if (rawOptions.mode !== undefined) options.mode = rawOptions.mode;
   if (rawOptions.limit !== undefined) options.limit = rawOptions.limit;

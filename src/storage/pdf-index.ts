@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { deflateRawSync } from 'node:zlib';
 import type { PreparedIndexNote } from './db.js';
 import { digest, withProjection } from './document-text.js';
 
@@ -31,13 +32,17 @@ export function publishPages(db: DB, noteId: number, note: PreparedIndexNote) {
       DELETE FROM pdf_fts WHERE rowid=old.id;
     END;
   `);
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS pdf_details(page_id INTEGER PRIMARY KEY REFERENCES pdf_pages(id) ON DELETE CASCADE, marks TEXT, recognized BLOB)',
+  );
+  const details = db.prepare('INSERT INTO pdf_details VALUES(?,?,?)');
   db.prepare('DELETE FROM pdf_pages WHERE note_id=?').run(noteId);
   const add = db.prepare(
     'INSERT INTO pdf_pages(note_id,page,start,end,hash,ocr,unreadable,parts) VALUES(?,?,?,?,?,?,?,?)',
   );
   for (const [i, span] of note.pdf.entries()) {
     const text = note.content.slice(span.start, span.end);
-    withProjection(db, text, () =>
+    const result = withProjection(db, text, () =>
       add.run(
         noteId,
         i + 1,
@@ -49,5 +54,13 @@ export function publishPages(db: DB, noteId: number, note: PreparedIndexNote) {
         span.parts ? JSON.stringify(span.parts) : null,
       ),
     );
+    // Only the filtered OCR projection needs to survive a cold start.
+    // Born-digital text remains reconstructible from the verified PDF.
+    if (span.marks?.length || span.ocr)
+      details.run(
+        result.lastInsertRowid,
+        span.marks?.length ? JSON.stringify(span.marks) : null,
+        span.ocr ? deflateRawSync(Buffer.from(text)) : null,
+      );
   }
 }

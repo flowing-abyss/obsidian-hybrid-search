@@ -20,7 +20,7 @@ import {
   type FragmentRow,
 } from './document-text.js';
 import { bumpIndexVersion } from './index-state.js';
-import { publishPages } from './pdf-index.js';
+import { hasPages, publishPages } from './pdf-index.js';
 import { prepareRead } from './read-statement.js';
 import { closeRenderer } from './snippets.js';
 
@@ -1735,6 +1735,7 @@ export function getNotesNeedingRepair(): string[] {
       .prepare(
         `SELECT path FROM index_failures WHERE operation='index' AND path<>''
     UNION SELECT n.path FROM notes n JOIN chunks c ON c.note_id=n.id WHERE c.embedding_status='failed'
+    ${hasPages(getDb()) ? 'UNION SELECT n.path FROM notes n JOIN pdf_pages p ON n.id=p.note_id WHERE p.unreadable<>0' : ''}
     ORDER BY path`,
       )
       .all() as Array<{ path: string }>

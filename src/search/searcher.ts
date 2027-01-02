@@ -44,6 +44,7 @@ import {
   withDocumentReads,
 } from '../storage/document-text.js';
 import { getIndexVersion } from '../storage/index-state.js';
+import { densePages } from '../storage/passages.js';
 import { hasIndexedPdf } from '../storage/pdf-queries.js';
 import {
   assertSearchStorageReady,
@@ -62,6 +63,7 @@ import {
 } from '../storage/search-queries.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
 import { lexicalQuery } from './lexical-query.js';
+import { searchPassages } from './passages.js';
 import { readPdf, resolveEvidence } from './pdf.js';
 import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
 
@@ -110,6 +112,8 @@ interface MatchAnchor {
 }
 
 export interface SearchResult {
+  line?: number;
+  annotation?: string;
   page?: number;
   pages?: number[];
   path: string;
@@ -138,8 +142,16 @@ export interface SearchResult {
 
 function documentFilter(options: SearchOptions, mode?: 'filter-only') {
   const predicate = buildFilterPredicate(options, mode);
-  if (options.pdf !== false || !hasIndexedPdf()) return predicate;
-  const clause = "lower(substr(n.path,-4)) <> '.pdf'";
+  const clauses = [];
+  if (options.pdf === false && hasIndexedPdf()) clauses.push("lower(substr(n.path,-4)) <> '.pdf'");
+  if (options.ext)
+    clauses.push(
+      options.ext === 'md'
+        ? "lower(substr(n.path,-3)) = '.md'"
+        : "lower(substr(n.path,-4)) = '.pdf'",
+    );
+  if (!clauses.length) return predicate;
+  const clause = clauses.join(' AND ');
   return {
     ...predicate,
     isEmpty: false,
@@ -150,6 +162,8 @@ function documentFilter(options: SearchOptions, mode?: 'filter-only') {
 export interface SearchOptions {
   /** Legacy IPC clients can only render Markdown. Filter before taking top K. */
   pdf?: boolean;
+  within?: string;
+  ext?: 'md' | 'pdf';
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
   scope?: string | string[];
   limit?: number;
@@ -176,6 +190,7 @@ export interface SearchOptions {
 }
 
 interface RawResult {
+  annotation?: string;
   page?: number;
   pages?: number[];
   vectorPage?: { page: number; start: number; end: number };
@@ -623,6 +638,7 @@ function getHeadingPathFromContent(before: string): string | null {
  * @param excludeLinkedFrom when set, omits that note and everything it links to —
  *   the "already known" set for a similarity lookup.
  */
+const passageQueries = new WeakMap<RawResult, Float32Array>();
 function searchVector(
   queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
@@ -657,6 +673,8 @@ function searchVector(
           scores: { semantic: similarity },
           loadVector: (result: RawResult) => {
             if (row.page && isPdf(row.path)) {
+              if (queryEmbedding instanceof Float32Array)
+                passageQueries.set(result, queryEmbedding);
               result.vectorPage = { page: row.page, start: row.start, end: row.end };
               return;
             }
@@ -749,12 +767,20 @@ function lexicalWeight(vectors: RawResult[]) {
 // hundreds of times. Give a unique consecutive phrase its own vote.
 function uniquePhrase(
   query: string,
+  lexical: RawResult[],
   length: number,
   anchors: boolean,
   predicate?: FilterPredicate,
 ) {
   const words = query.normalize('NFC').match(/[\p{L}\p{N}]+/gu);
-  if (!words || words.length < 3 || words.length > 32) return [];
+  if (!words || words.length > 32) return [];
+  // One exact reference can be the only occurrence in a personal library.
+  // Never apply the literal vote to a short or ambiguous prefix.
+  if (
+    words.length < 3 &&
+    !(lexical.length === 1 && isPdf(lexical[0]!.path) && words.join('').length >= 5)
+  )
+    return [];
   const phrase = '"' + words.join(' ') + '"';
   const rows = searchBm25(query, 2, length, anchors, predicate, 'hybrid', phrase);
   return rows.length === 1 ? rows : [];
@@ -1166,7 +1192,8 @@ function cacheKey(input: string, options: SearchOptions): string {
   // Include reranker model so that changing RERANKER_MODEL invalidates the cache
   const rerankStr = options.rerank ? config.rerankerModel : '';
   const queriesStr = options.queries && options.queries.length > 1 ? options.queries.join('|') : '';
-  const anchorsStr = (options.anchors ? 'a' : '') + (options.pdf === false ? 'm' : '');
+  const anchorsStr =
+    (options.ext ?? '') + (options.anchors ? 'a' : '') + (options.pdf === false ? 'm' : '');
   // Two-component version:
   //   getDbVersion() — shared via SQLite settings; any process that modifies the DB
   //                    bumps it, invalidating caches in all other processes.
@@ -1192,6 +1219,22 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   const threshold = options.threshold ?? 0.0;
   const noLimit = limit === 0;
   const snippetLength = options.snippetLength ?? 300;
+
+  if (options.within !== undefined) {
+    const hits = await searchPassages(input, options, documentFilter(options), embedQuery);
+    const file = hits[0]?.path;
+    if (
+      file &&
+      readDependencies()?.get(file) !== createNoteSourceReader(config.vaultPath).fingerprint(file)
+    )
+      throw new Error('Document changed. Run ohs reindex.');
+    return hits.map((hit, index) => {
+      const result = toSearchResult(hit);
+      result.snippet = capSnippet(hit.snippet, snippetLength, hit.hit);
+      result.rank = index + 1;
+      return result;
+    });
+  }
 
   // Path-based lookup when --path is given explicitly, OR when related mode is
   // requested and the input looks like a note path (allows the shorthand
@@ -1223,10 +1266,11 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     const fmStr = Array.isArray(options.frontmatter)
       ? options.frontmatter.join(',')
       : (options.frontmatter ?? '');
-    const key = `related${options.pdf === false ? 'm' : ''}\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
+    const key = `related${options.ext ?? ''}${options.pdf === false ? 'm' : ''}\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
     const cached = cachedResults(key);
     if (cached) return cached;
     let related = searchRelated(resolvedPath, maxDepth, direction, snippetLength, linkType);
+    if (options.ext) related = related.filter((r) => isPdf(r.path) === (options.ext === 'pdf'));
     if (options.pdf === false) related = related.filter((r) => !isPdf(r.path));
     // Apply scope, tag, and frontmatter filters (related bypasses the normal pipeline)
     if (hasFilterValue(options.scope)) {
@@ -1269,7 +1313,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   if (
     !input &&
     !isPathLookup &&
-    [options.frontmatter, options.tag, options.scope].some(hasFilterValue)
+    [options.frontmatter, options.tag, options.scope, options.ext].some(hasFilterValue)
   ) {
     const predicate = documentFilter(options, 'filter-only');
     // Keep literal commas distinct from separators between multiple filter values.
@@ -1380,6 +1424,22 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   let selected = applyThreshold(results, threshold);
   if (!noLimit) selected = selected.slice(0, limit);
   if (selected.some((r) => isPdf(r.path))) await loadPdfMatches(selected, snippetLength > 0);
+  // Preserve the best evidence and lexical alternatives. Limit exact
+  // follow-up to the leading two documents, never the whole candidate pool.
+  for (const hit of selected.slice(0, 2)) {
+    const vector = passageQueries.get(hit);
+    if (!vector || !hit.page || !snippetLength || !hit.vectorPage) continue;
+    const pages = new Set([hit.page, ...(hit.pages ?? [])]);
+    for (const page of densePages(hit.path, vector)) {
+      pages.add(page);
+      if (pages.size === 5) break;
+    }
+    if (pages.size > 1) hit.pages = [...pages].slice(1);
+  }
+  if (selected.some((hit) => hit.annotation)) {
+    for (const hit of selected) if (hit.annotation) hit.score = Math.min(1, hit.score * 1.03);
+    selected.sort((a, b) => b.score - a.score);
+  }
   const { filteredResults, final } = measureSearchStageSync('filterAndFormat', () => {
     // Scope, tag and frontmatter are pushed into every retrieval arm as a SQL
     // predicate, so there is nothing left for them to trim here. applyThreshold
@@ -1474,6 +1534,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
         // A removed directory or unsafe replacement also invalidates the page.
       }
       sources.set(result.path, '');
+      delete result.annotation;
       delete result.page;
       delete result.pages;
       result.snippet = '';
@@ -1646,7 +1707,7 @@ async function searchByQuery(
   );
   const literal =
     compact && bm25Results.length && hasIndexedPdf()
-      ? uniquePhrase(query, snippetLength, buildAnchors, predicate)
+      ? uniquePhrase(query, bm25Results, snippetLength, buildAnchors, predicate)
       : [];
   let results = measureSearchStageSync('rrfFusion', () =>
     fuseHybrid(query, vectorResults, bm25Results, fuzzyResults, compact, literal),

@@ -74,13 +74,23 @@
     "dist/src",
     "dist/eval",
     "assets/banner.png",
+    "OCR-NOTICES.md",
     "README.md",
     "LICENSE"
+  ],
+  "bundleDependencies": [
+    "tesseract.js-core",
+    "@tesseract.js-data/eng",
+    "@tesseract.js-data/rus",
+    "@tesseract.js-data/osd"
   ],
   "dependencies": {
     "@hyzyla/pdfium": "3.0.1",
     "@modelcontextprotocol/node": "^2.1.3",
     "@modelcontextprotocol/server": "^2.6.0",
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/osd": "1.0.0",
+    "@tesseract.js-data/rus": "1.0.0",
     "better-sqlite3": "^13.2.0",
     "chokidar": "^6.0.1",
     "cli-table3": "^0.6.5",
@@ -89,10 +99,13 @@
     "ignore": "^7.0.19",
     "js-tiktoken": "^1.0.21",
     "onnxruntime-node": "^1.31.1",
+    "pdf-lib": "1.17.1",
     "picocolors": "^1.1.1",
     "remark-gfm": "^4.0.1",
     "remark-parse": "^11.0.0",
     "sqlite-vec": "^0.1.9",
+    "tesseract.js": "7.0.0",
+    "tesseract.js-core": "7.0.0",
     "unified": "^11.0.6",
     "unist-util-visit": "^5.2.0",
     "yaml": "^2.9.1",
@@ -134,6 +147,7 @@
     ]
   },
   "allowScripts": {
+    "tesseract.js": false,
     "better-sqlite3": false,
     "onnxruntime-node": true,
     "esbuild": true,

@@ -1,3 +1,4 @@
+import { pdfVersion } from '../content/pdf.js';
 import { getChunkPolicyStatus } from '../indexing/chunk-policy.js';
 import { getIndexingStatus } from '../indexing/indexer.js';
 import { activeModelName, useRemoteEmbeddings } from '../inference/embedder.js';
@@ -23,12 +24,20 @@ export function buildStatusPayload({
 
   return {
     ...pdfCoverage(),
+    document_search: pdfVersion,
     total: stats.total,
     indexed: stats.indexed,
     // Notes with no body to embed — empty or frontmatter-only. They are still
     // indexed for title, tag and fulltext search, so this is not a failure.
     notes_without_chunks: stats.withoutChunks,
     pending: indexingStatus.queued,
+    indexing: {
+      running: indexingStatus.isRunning,
+      processed: indexingStatus.processed,
+      total: indexingStatus.total,
+      remaining: indexingStatus.queued,
+      ...(stats.failedChunks || stats.failedIndexing ? { retry: 'ohs reindex --errors' } : {}),
+    },
     chunks: stats.chunks,
     // Chunks the embedding provider rejected. Unlike the above, this is a failure.
     failed_chunks: stats.failedChunks,

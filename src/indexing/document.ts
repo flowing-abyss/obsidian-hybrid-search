@@ -6,7 +6,6 @@ import {
   type Chunk,
 } from '../content/chunker.js';
 import { projectionParts, sourceLocation, type DocumentSource } from '../content/document.js';
-import { pdfVersion } from '../content/pdf.js';
 import {
   activeModelName,
   embedDetailed,
@@ -24,6 +23,9 @@ import {
   type EmbeddedChunk,
 } from './chunk-embedding.js';
 import type { IndexRunContext } from './indexer.js';
+// The input identity predates the new extractor. Identical provider, token
+// policy and final embedding bytes remain reusable across extraction changes.
+const pdfInputVersion = 'pdfium-3.0.1-tess-v1';
 
 export function assertIndexRun(run: IndexRunContext): void {
   run.signal.throwIfAborted();
@@ -98,7 +100,7 @@ export async function prepareDocument(
       createHash('sha256')
         .update(
           JSON.stringify([
-            pdfVersion,
+            pdfInputVersion,
             modelName,
             config.apiBaseUrl,
             tokenPolicy.limit,

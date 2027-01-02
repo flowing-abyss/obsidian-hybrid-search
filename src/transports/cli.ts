@@ -25,6 +25,7 @@ import {
   getStoredEmbeddingDim,
   getStoredModel,
 } from '../storage/db.js';
+import { pdfCoverage } from '../storage/pdf-queries.js';
 import { createNoteSourceReader, statNoteSource } from '../vault/note-source.js';
 import { discoverConfig } from '../vault/vault-config.js';
 import {
@@ -107,9 +108,21 @@ function truncateAtWord(text: string, maxLen: number): string {
   return (lastSpace > maxLen * 0.7 ? cut.slice(0, lastSpace) : cut) + '...';
 }
 
+function validLocation(n?: number) {
+  return n !== undefined && Number.isSafeInteger(n) && n > 0;
+}
+function targetState(result: { path: string; page?: number; annotation?: string; line?: number }) {
+  const annotation =
+    result.annotation && /^[1-9]\d{0,9}R(?:[1-9]\d{0,4})?$/.test(result.annotation)
+      ? '&annotation=' + result.annotation
+      : '';
+  return isPdf(result.path)
+    ? "{subpath:'#page=" + result.page + annotation + "'}"
+    : '{line:' + ((result.line ?? 1) - 1) + '}';
+}
 async function openInObsidian(
   vaultPath: string,
-  results: { path: string; page?: number }[],
+  results: { path: string; page?: number; annotation?: string; line?: number }[],
 ): Promise<void> {
   const vault = 'vault=' + path.basename(vaultPath);
   const executable =
@@ -120,11 +133,12 @@ async function openInObsidian(
     const file = result.path.normalize('NFC');
     if (!file) continue;
     const page = result.page;
-    if (page && Number.isSafeInteger(page) && page > 0 && isPdf(file)) {
+    if ((validLocation(page) && isPdf(file)) || (validLocation(result.line) && !isPdf(file))) {
+      const state = targetState(result);
       // The CLI's open command treats #page= as part of the filename. Only
       // base64 data enters the fixed script; vault names travel as argv.
       const encoded = Buffer.from(file).toString('base64');
-      const code = `(async()=>{const f=app.vault.getFileByPath(new TextDecoder().decode(Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))));if(!f)throw Error('Missing PDF');await app.workspace.getLeaf('tab').openFile(f,{eState:{subpath:'#page=${page}'}});return 'ohs-opened'})()`;
+      const code = `(async()=>{const f=app.vault.getFileByPath(new TextDecoder().decode(Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))));if(!f)throw Error('Missing document');await app.workspace.getLeaf('tab').openFile(f,{eState:${state}});return 'ohs-opened'})()`;
       try {
         const { stdout } = await execAsync(executable, [vault, 'eval', 'code=' + code], {
           timeout: 10000,
@@ -133,7 +147,8 @@ async function openInObsidian(
       } catch {
         // Older hosts can still open the file through the normal command.
       }
-      console.error(`Page navigation unavailable. Open [[${file}#page=${page}]]`);
+      if (!page) console.error('Line navigation unavailable. Opening the note.');
+      else console.error(`Page navigation unavailable. Open [[${file}#page=${page}]]`);
     }
     try {
       const { stdout } = await execAsync(executable, [vault, 'open', 'path=' + file, 'newtab'], {
@@ -153,6 +168,8 @@ async function openInObsidian(
 interface SearchOpts {
   path?: string;
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
+  ext?: 'md' | 'pdf';
+  within?: string;
   scope: string[];
   folder: string[];
   limit?: string;
@@ -340,7 +357,11 @@ function printSearchTable(
   });
 
   for (const r of results) {
-    const location = r.page ? r.path + '#page=' + r.page : r.path;
+    const location = r.page
+      ? r.path + '#page=' + r.page + (r.annotation ? '&annotation=' + r.annotation : '')
+      : r.line
+        ? r.path + ':' + r.line
+        : r.path;
     const row = [];
     if (!filterOnlyMode) row.push(colorScore(r.score));
     row.push(
@@ -441,6 +462,8 @@ program
     '--path <path>',
     'Note path for semantic similarity search; with --related, traverses links/backlinks',
   )
+  .option('--within <file>', 'Rank passages in one exact vault-relative Markdown or PDF path')
+  .option('--ext <format>', 'Restrict results to md or pdf')
   .option(
     '--scope <scope>',
     'Limit to subfolder(s). Repeatable; prefix with "-" to exclude',
@@ -505,7 +528,12 @@ program
     const frontmatterFilters = [...opts.frontmatter, ...opts.prop];
     const scopeFilters = [...opts.scope, ...opts.folder];
     const hasFilters =
-      frontmatterFilters.length > 0 || opts.tag.length > 0 || scopeFilters.length > 0;
+      frontmatterFilters.length > 0 ||
+      opts.tag.length > 0 ||
+      scopeFilters.length > 0 ||
+      opts.ext !== undefined;
+    if (opts.ext !== undefined && opts.ext !== 'md' && opts.ext !== 'pdf')
+      failCliValidation(new Error('Expected --ext md or pdf'));
     if (!effectiveInput && !hasFilters) {
       program.help();
       return;
@@ -548,6 +576,8 @@ program
     try {
       results = await search(effectiveInput ?? '', {
         mode: opts.mode,
+        within: opts.within,
+        ext: opts.ext,
         scope: scopeFilters.length > 0 ? scopeFilters : undefined,
         limit: parsedLimit,
         threshold,
@@ -642,6 +672,10 @@ program
       const result = await cliIndexer.reindex({ path: filePath, force: opts.force });
       if (filePath) console.log(JSON.stringify(result, null, 2));
       if (result.errors.length > 0) process.exitCode = 1;
+      if (pdfCoverage().pdf?.partial?.length)
+        process.stderr.write(
+          'PDF coverage is partial. See ohs status and retry with ohs reindex --errors.\n',
+        );
     } finally {
       await cliIndexer.close();
       closeDb();

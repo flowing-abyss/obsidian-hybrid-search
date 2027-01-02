@@ -9,6 +9,7 @@
     ".ai/skills/*/scripts/*.{js,mjs}",
     "src/inference/reranker-worker.ts",
     "src/content/pdf-worker.ts",
+    "src/content/ocr-worker.ts",
     ".ai/tests/*.test.mjs",
     ".ai/skills/*/scripts/*.test.mjs",
     "scripts/tests/*.test.mjs"

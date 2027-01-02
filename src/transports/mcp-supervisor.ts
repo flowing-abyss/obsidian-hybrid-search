@@ -11,11 +11,13 @@ import {
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pdfVersion } from '../content/pdf.js';
 import { config } from '../runtime/config.js';
 import { getLocalStateDirectory } from '../runtime/local-state.js';
 import { normalizeAllowedHosts } from './mcp-http-server.js';
 
 export interface McpState {
+  documentPolicy?: string;
   pid: number;
   host: string;
   port: number;
@@ -202,9 +204,9 @@ Requested:
 Run "obsidian-hybrid-search serve stop" before starting a different server, or set an explicit XDG_CACHE_HOME for separate state.`;
 }
 
-async function fetchHealthInfo(healthUrl: string): Promise<McpHealthInfo | null> {
+async function fetchHealthInfo(healthUrl: string, timeoutMs = 3000): Promise<McpHealthInfo | null> {
   try {
-    const res = await fetch(healthUrl, { signal: AbortSignal.timeout(500) });
+    const res = await fetch(healthUrl, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
     const body = (await res.json()) as { ok?: unknown };
     if (body.ok !== true) return null;
@@ -217,7 +219,7 @@ async function fetchHealthInfo(healthUrl: string): Promise<McpHealthInfo | null>
 async function waitForStateHealth(state: McpState, timeoutMs = 10_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (healthMatchesState(state, await fetchHealthInfo(state.healthUrl))) return true;
+    if (healthMatchesState(state, await fetchHealthInfo(state.healthUrl, 500))) return true;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return false;
@@ -234,6 +236,10 @@ export async function ensureMcpServer(options: EnsureMcpOptions): Promise<Ensure
     healthMatchesState(existing, await fetchHealthInfo(existing.healthUrl))
   ) {
     if (matchesRequestedState(existing, options, vaultPath)) {
+      if (existing.documentPolicy !== pdfVersion)
+        throw new Error(
+          'An older OHS server is running. Run ohs serve stop, then ohs serve, and reconnect the plugin.',
+        );
       return { state: existing, started: false };
     }
     throw new Error(formatMcpStateMismatchError(existing, options, vaultPath));
@@ -258,6 +264,7 @@ export async function ensureMcpServer(options: EnsureMcpOptions): Promise<Ensure
 
   child.unref();
   const state: McpState = {
+    documentPolicy: pdfVersion,
     pid: child.pid,
     host: options.host,
     port: options.port,
