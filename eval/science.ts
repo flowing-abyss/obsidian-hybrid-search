@@ -32,8 +32,10 @@ import { measure, type Query } from './science/metrics.js';
 const [dir, out, split = 'work', ...modes] = process.argv.slice(2);
 assert(
   dir && out && ['work', 'control'].includes(split),
-  'tsx eval/science.ts DIR NEW_OUT [work|control] [--extend] [fulltext semantic hybrid]',
+  'tsx eval/science.ts DIR NEW_OUT [work|control] [--extend|--replay=RUN_JSON] [fulltext semantic hybrid]',
 );
+const replay = modes[0]?.startsWith('--replay=') ? modes.shift()!.slice(9) : undefined;
+if (replay !== undefined) assert(replay.length > 0, 'Specify an index run record');
 const extend = modes[0] === '--extend';
 if (extend) modes.shift();
 assert(
@@ -55,6 +57,7 @@ assert(
     manifest.name,
   ),
 );
+if (replay) assert(pdf && !extend, 'Use replay only for PDF evidence');
 if (extend)
   assert(
     ['extra', 'expanded', 'full'].includes(manifest.name),
@@ -129,6 +132,25 @@ function markdownIndex() {
   return indexWorker(vault, 'incremental');
 }
 
+function frozenPdfIndex(file: string) {
+  const prior = readJson<{
+    modelHash: string;
+    manifest: string;
+    implementation: string;
+    index: { digest: string; generation: number; vectors: number; docs: number; sqlite: number };
+  }>(file);
+  const target = path.join(vault, dbFile);
+  assert.equal(prior.modelHash, modelHash);
+  assert.equal(prior.manifest, sha(readFileSync(manifestPath)));
+  assert.equal(prior.index.docs, files.length);
+  assert(
+    !statSync(target + '-wal', { throwIfNoEntry: false })?.size,
+    'Close and checkpoint the PDF index',
+  );
+  assert.equal(prior.index.digest, sha(readFileSync(target)), 'PDF index changed');
+  return { ...prior.index, reused: true, from: prior.implementation };
+}
+
 async function pdfIndex() {
   const { createIndexService } = await import('../src/indexing/index-service.js');
   const db = openDb();
@@ -147,11 +169,12 @@ async function pdfIndex() {
     docs: files.length,
     ms,
     sqlite: statSync(path.join(vault, dbFile)).size,
+    digest: sha(readFileSync(path.join(vault, dbFile))),
   };
 }
 
 try {
-  const index = pdf ? await pdfIndex() : markdownIndex();
+  const index = replay ? frozenPdfIndex(replay) : pdf ? await pdfIndex() : markdownIndex();
   const sql = watchSearchSql(openDb());
   assert.equal(index.generation, getDbVersion());
   const metadata = {

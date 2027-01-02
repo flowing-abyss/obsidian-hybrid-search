@@ -15,6 +15,16 @@ npm test -- test/science.test.ts
 
 Preparation accepts `--offline` with the verified archives and raw PDFs already present in `$root`. Use a fresh target and result directory every time. A failed preparation leaves a `.partial` directory. Preserve it for diagnosis or move it aside before retrying. Markdown indexes use the same validated cache as [the multilingual suite](../multilingual/README.md). PDF runs force a rebuild. A run writes a separate file for each completed mode. Add mode names after `work` to restrict the run. The default order is fulltext, semantic, hybrid. The runner uses production `search` with anchors, a 300-character snippet and a ten-document limit. It invalidates the answer cache between requests. Results include source and weight fingerprints, per-query ranks, locations, scores and elapsed time.
 
+When testing a change to PDF search alone, keep a copy of the closed index. The explicit `--replay` path verifies the weights, manifest, SQLite file digest and generation. It records both the previous implementation and the new one. The index timing belongs to the original build. Rebuild whenever the experiment changes extraction or indexing.
+
+```bash
+cp -R "$root/pdf-dev" "$root/pdf-dev-replay"
+node --import tsx eval/science.ts "$root/pdf-dev-replay" "$root/replay-work" work \
+  --replay="$root/pdf-dev-work/run.json"
+python3 -B eval/science/report.py "$root/pdf-dev" "$root/replay-work/hybrid.json" \
+  --baseline "$root/pdf-dev-work/hybrid.json"
+```
+
 After freezing the finalist, use `control` with the two existing SciFact-Open vaults or prepare `qasper-test` and `pdf-test` and pass their directories. `qasper-train` is available for additional work. To attempt the complete 500,000-abstract run, replace both occurrences of the vault name with `full` as follows.
 
 ```bash
