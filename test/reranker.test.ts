@@ -469,3 +469,18 @@ describe('CrossEncoderReranker.ensureLoaded failure', () => {
     assert.strictEqual(scores[1], 0);
   });
 });
+
+it('allows search to distinguish unavailable scores and retry a rejected model load', async () => {
+  const r = new CrossEncoderReranker('mock-model');
+  const load = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('private data'))
+    .mockResolvedValue(makeMockPipeline(() => 0.75));
+  Object.assign(r, { _loadModel: load });
+  const candidates = [{ title: 'A', snippet: 'text' }];
+  await assert.rejects(
+    r.scoreAll('q', candidates, { requireScores: true }),
+    /^Error: Reranker unavailable$/,
+  );
+  assert.deepEqual(await r.scoreAll('q', candidates), [0.75]);
+});

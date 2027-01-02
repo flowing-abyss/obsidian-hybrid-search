@@ -1429,6 +1429,7 @@ async function applyRerank(
         chunkText: c.chunkText,
         snippet: c.snippet,
       })),
+      { requireScores: true },
     );
     // Position-aware blending: mix normalized hybrid score with sigmoid(logit).
     // Pre-rerank hybrid position determines how much we trust retrieval vs reranker:
