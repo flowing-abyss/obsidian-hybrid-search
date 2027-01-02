@@ -22,6 +22,13 @@ python3 -B eval/science/prepare.py "$root" full
 node --import tsx eval/science.ts "$root/full" "$root/full-work" work hybrid
 ```
 
+For a nested extension, close all benchmark clients and use a validated candidate index and a fresh larger vault. The explicit `--extend` path copies the checkpointed database, calls product incremental indexing, rechecks all note and vector counts and records the result. It keeps existing candidate row IDs ahead of the added rows. Compare runs using the same build order for deterministic tie resolution. Omit the flag for subsequent runs against the now-built index.
+
+```bash
+python3 -B eval/science/prepare.py "$root" extra --offline
+node --import tsx eval/science.ts "$root/extra" "$root/extra-work" work --extend
+```
+
 ## QASPER
 
 [Dasigi et al.](https://aclanthology.org/2021.naacl-main.365/) released [QASPER](https://huggingface.co/datasets/allenai/qasper) under CC BY 4.0. Use the original v0.3 archives pinned in [prepare.py](../../eval/science/prepare.py). The official train, dev and test files contain 888/281/416 distinct papers and 2,593/1,005/1,451 questions respectively. The same generic question can refer to unrelated facts in different papers. Group by arXiv ID. The indexed Markdown consists of the original title, abstract, section names, paragraphs and figure/table captions. Stable zero-based section.paragraph IDs and UTF-16 body offsets live in `positions.json`. Questions and alternatives, including annotation IDs and unresolved counts, stay in `queries.json`. An ambiguous block or missing block disqualifies that annotation. Never shorten a required set or union alternatives.
@@ -38,7 +45,7 @@ Select the first 40 dev papers and 16 test papers by lowercase SHA-256 of UTF-8 
 
 ## SciFact-Open
 
-[Wadden et al.](https://aclanthology.org/2022.findings-emnlp.347/) provide [data and annotation provenance](https://github.com/dwadden/scifact-open/blob/main/doc/data.md). The [original SciFact terms](https://github.com/allenai/scifact/blob/master/LICENSE.md) distinguish claims and annotations (CC BY 4.0) from S2ORC abstracts (ODC-By 1.0). Consult the respective sources for reuse. Each abstract is one Markdown document named by its S2ORC ID. The official candidates comprise 12,236 documents. The 25,000-document run adds 12,764 independent distractors using the same hash order as QASPER over all remaining corpus IDs. Pool selection changes the difficulty. Report scales separately.
+[Wadden et al.](https://aclanthology.org/2022.findings-emnlp.347/) provide [data and annotation provenance](https://github.com/dwadden/scifact-open/blob/main/doc/data.md). The [original SciFact terms](https://github.com/allenai/scifact/blob/master/LICENSE.md) distinguish claims and annotations (CC BY 4.0) from S2ORC abstracts (ODC-By 1.0). Consult the respective sources for reuse. Each abstract is one Markdown document named by its S2ORC ID. The official candidates comprise 12,236 documents. The 14,236-document `extra` and 25,000-document `expanded` runs add 2,000 and 12,764 independent distractors respectively using the same hash order as QASPER over all remaining corpus IDs. Pool selection changes the difficulty. Report scales separately.
 
 All 279 claims reuse the original SciFact test texts. The [1.4 fixture](../multilingual/README.md) instead scored 100 train and 300 development claims. `overlap.json` flags matching text, token-set Jaccard at least 0.65 (including many negations), and overlap between available source, cited or evidence IDs and the older cited or judged papers. The original release lacks citing-paper IDs. This screen cannot rule out every paraphrase. Connect claims transitively by source, cited or evidence ID or normalized claim. The lowest numeric claim ID names each group. Keep groups with overlap in work. Of the remainder, hashes starting with c through f go to control. These are retrieval splits within the published data, never official fact-verification scores.
 

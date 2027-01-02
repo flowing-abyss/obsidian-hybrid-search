@@ -2,10 +2,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  constants,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import { cpus } from 'node:os';
 import path from 'node:path';
-import { workerSource } from './bench/identity.js';
+import { matchesIndex, workerSource } from './bench/identity.js';
 import {
   benchEnv,
   dbFile,
@@ -23,7 +32,13 @@ import { measure, type Query } from './science/metrics.js';
 const [dir, out, split = 'work', ...modes] = process.argv.slice(2);
 assert(
   dir && out && ['work', 'control'].includes(split),
-  'tsx eval/science.ts DIR NEW_OUT [work|control] [fulltext semantic hybrid]',
+  'tsx eval/science.ts DIR NEW_OUT [work|control] [--extend] [fulltext semantic hybrid]',
+);
+const extend = modes[0] === '--extend';
+if (extend) modes.shift();
+assert(
+  modes.every((m) => ['fulltext', 'semantic', 'hybrid'].includes(m)),
+  'Unknown mode',
 );
 const vault = path.resolve(dir, 'dataset');
 const manifestPath = path.resolve(dir, 'manifest.json');
@@ -36,10 +51,15 @@ const manifest = readJson<{
 }>(manifestPath);
 const pdf = manifest.name.startsWith('pdf-');
 assert(
-  /^(?:qasper|pdf|paired|sample)-(?:dev|test|train)$|^(?:candidates|expanded|full)$/.test(
+  /^(?:qasper|pdf|paired|sample)-(?:dev|test|train)$|^(?:candidates|extra|expanded|full)$/.test(
     manifest.name,
   ),
 );
+if (extend)
+  assert(
+    ['extra', 'expanded', 'full'].includes(manifest.name),
+    'Extend only a larger SciFact-Open vault',
+  );
 if (manifest.split) assert.equal(split, manifest.split === 'test' ? 'control' : 'work');
 assert(lstatSync(vault).isDirectory());
 const hash = createHash('sha256');
@@ -71,13 +91,42 @@ const { bumpIndexVersion } = await import('../src/storage/index-state.js');
 const { search } = await import('../src/search/searcher.js');
 assert.equal(activeModelName(), 'local:' + E5);
 
-function markdownIndex() {
+function indexWorker(folder: string, action: 'ensure' | 'incremental') {
   const raw = execFileSync(
     process.execPath,
-    [...nodeEntry('eval/bench-index.ts'), 'ensure', indexer, '--offline'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+    [...nodeEntry('eval/bench-index.ts'), action, indexer, '--offline'],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+      env: benchEnv(folder, process.env, true),
+    },
   );
-  return JSON.parse(raw) as { generation: number };
+  return JSON.parse(raw) as { generation: number; reused: boolean; docs: number };
+}
+
+function markdownIndex() {
+  if (!extend) return indexWorker(vault, 'ensure');
+  const base = path.resolve(vault, '../../candidates');
+  const folder = path.join(base, 'dataset');
+  const source = path.join(folder, dbFile);
+  const target = path.join(vault, dbFile);
+  assert(!existsSync(target) && !existsSync(target + '-wal'), 'Extend only a fresh target');
+  const descriptor = path.join(base, 'manifest.json');
+  const original = readJson<{ queries: string; name: string }>(descriptor);
+  assert(original.name === 'candidates' && original.queries === manifest.queries);
+  const { key } = readJson<{ key: string }>(path.join(base, 'index.json'));
+  assert(
+    modelHash && matchesIndex(workerSource(), key, sha(readFileSync(descriptor)), modelHash),
+    'Source index incompatible',
+  );
+  assert(lstatSync(source).isFile());
+  const prior = indexWorker(folder, 'ensure');
+  assert(
+    prior.reused && prior.docs === 12236 && !existsSync(source + '-wal'),
+    'Use a closed matching candidate index',
+  );
+  copyFileSync(source, target, constants.COPYFILE_EXCL);
+  return indexWorker(vault, 'incremental');
 }
 
 async function pdfIndex() {

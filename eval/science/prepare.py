@@ -245,6 +245,13 @@ def document_id(doc):
     return str(key)
 
 
+SIZES = dict(candidates=12236, extra=14236, expanded=25000, full=500000)
+
+
+def distractors(ids, candidates, size):
+    return set(sorted(set(ids) - set(candidates), key=rank)[:size - len(candidates)])
+
+
 def write_claim_corpus(tar, dest, name, candidates):
     if name == 'candidates':
         docs = candidates.values()
@@ -252,11 +259,11 @@ def write_claim_corpus(tar, dest, name, candidates):
         def corpus():
             yield from map(json.loads, tar.extractfile('data/corpus.jsonl'))
         docs = corpus()
-        if name == 'expanded':
+        if name in ('extra', 'expanded'):
             # Select by ID alone. The hash order is independent of the pooling models.
             ids = {document_id(d) for d in docs}
             require(len(ids) == 500000 and ids.issuperset(candidates), "Invalid corpus")
-            keep = set(sorted(ids - candidates.keys(), key=rank)[:25000 - len(candidates)])
+            keep = distractors(ids, candidates, SIZES[name])
             docs = (d for d in corpus() if document_id(d) in candidates or document_id(d) in keep)
     count = 0
     for doc in docs:
@@ -266,7 +273,7 @@ def write_claim_corpus(tar, dest, name, candidates):
         with (dest / f'{key}.md').open('xb') as f:
             f.write(markdown(doc['title'], ' '.join(doc['abstract'])).encode())
         count += 1
-    require(count == dict(candidates=12236, expanded=25000, full=500000)[name], "Missing documents")
+    require(count == SIZES[name], "Missing documents")
 
 
 def scifact_open(root, dest, name, offline):
@@ -338,7 +345,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('name', choices=['sample-dev', 'paired-dev', 'paired-test', 'pdf-dev', 'pdf-test', 'qasper-dev', 'qasper-train', 'qasper-test',
-                                         'candidates', 'expanded', 'full'])
+                                         *SIZES])
     parser.add_argument('--offline', action='store_true')
     args = parser.parse_args()
     args.root.mkdir(parents=True, exist_ok=True)

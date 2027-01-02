@@ -3,7 +3,7 @@ import unittest
 from diagnose import compare_extraction
 from report import compare, slices
 from alignment import match, normalize_page
-from prepare import paper, group_claims, claim_evidence, overlaps, paired_rows, sample
+from prepare import paper, group_claims, claim_evidence, overlaps, paired_rows, sample, distractors
 
 
 class Fixtures(unittest.TestCase):
@@ -78,6 +78,14 @@ class Fixtures(unittest.TestCase):
         rows = {"2": dict(qas=[]), "1": dict(qas=[]), "9": dict(qas=[dict(question_id="a7d020120a00")])}
         self.assertIn("9", sample(rows, 1))
         self.assertEqual(list(sample(rows, 1)), list(sample(dict(reversed(rows.items())), 1)))
+
+    def test_corpus_extension_excludes_candidates_and_is_nested(self):
+        keys = ["11", "42", "900", "51", "87"]
+        first = distractors(keys, {"11"}, 2)
+        more = distractors(keys[::-1], {"11"}, 4)
+        self.assertNotIn("11", first)
+        self.assertEqual(len(first), 1)
+        self.assertTrue(first < more)
 
     def test_related_claims_form_transitive_groups(self):
         claims = [{"id": i, "claim": txt, "evidence": ev} for i, txt, ev in [
