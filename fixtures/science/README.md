@@ -15,7 +15,7 @@ npm test -- test/science.test.ts
 
 Preparation accepts `--offline` with the verified archives and raw PDFs already present in `$root`. Use a fresh target and result directory every time. A failed preparation leaves a `.partial` directory. Preserve it for diagnosis or move it aside before retrying. Markdown indexes use the same validated cache as [the multilingual suite](../multilingual/README.md). PDF runs force a rebuild. A run writes a separate file for each completed mode. Add mode names after `work` to restrict the run. The default order is fulltext, semantic, hybrid. The runner uses production `search` with anchors, a 300-character snippet and a ten-document limit. It invalidates the answer cache between requests. Results include source and weight fingerprints, per-query ranks, locations, scores and elapsed time.
 
-When testing a change to PDF search alone, keep a copy of the closed index. The explicit `--replay` path verifies the weights, manifest, SQLite file digest and generation. It records both the previous implementation and the new one. The index timing belongs to the original build. Rebuild whenever the experiment changes extraction or indexing.
+When testing changes to query processing alone on Markdown or PDF, keep a copy of the closed index. The explicit `--replay` path verifies the weights, manifest, SQLite file digest and generation. It records both the previous implementation and the new one. The index timing belongs to the original build. For Markdown, the run record contains both the logical row digest and the physical database digest. Rebuild whenever the experiment changes extraction or indexing.
 
 ```bash
 cp -R "$root/pdf-dev" "$root/pdf-dev-replay"

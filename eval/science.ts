@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import {
   constants,
   copyFileSync,
+  createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -57,7 +58,7 @@ assert(
     manifest.name,
   ),
 );
-if (replay) assert(pdf && !extend, 'Use replay only for PDF evidence');
+if (replay) assert(!extend, 'A frozen index cannot be extended');
 if (extend)
   assert(
     ['extra', 'expanded', 'full'].includes(manifest.name),
@@ -132,12 +133,25 @@ function markdownIndex() {
   return indexWorker(vault, 'incremental');
 }
 
-function frozenPdfIndex(file: string) {
+async function sqliteDigest(file: string) {
+  const hasher = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hasher.update(chunk as Buffer);
+  return hasher.digest('hex');
+}
+
+async function frozenIndex(file: string) {
   const prior = readJson<{
     modelHash: string;
     manifest: string;
     implementation: string;
-    index: { digest: string; generation: number; vectors: number; docs: number; sqlite: number };
+    index: {
+      digest: string;
+      sqliteDigest?: string;
+      generation: number;
+      vectors: number;
+      docs: number;
+      sqlite: number;
+    };
   }>(file);
   const target = path.join(vault, dbFile);
   assert.equal(prior.modelHash, modelHash);
@@ -145,9 +159,11 @@ function frozenPdfIndex(file: string) {
   assert.equal(prior.index.docs, files.length);
   assert(
     !statSync(target + '-wal', { throwIfNoEntry: false })?.size,
-    'Close and checkpoint the PDF index',
+    'Close and checkpoint the source index',
   );
-  assert.equal(prior.index.digest, sha(readFileSync(target)), 'PDF index changed');
+  // bench-index hashes the logical Markdown rows separately from the SQLite file.
+  const expected = pdf ? prior.index.digest : prior.index.sqliteDigest;
+  assert.equal(expected, await sqliteDigest(target), 'SQLite index changed');
   return { ...prior.index, reused: true, from: prior.implementation };
 }
 
@@ -169,12 +185,19 @@ async function pdfIndex() {
     docs: files.length,
     ms,
     sqlite: statSync(path.join(vault, dbFile)).size,
-    digest: sha(readFileSync(path.join(vault, dbFile))),
+    digest: await sqliteDigest(path.join(vault, dbFile)),
   };
 }
 
 try {
-  const index = replay ? frozenPdfIndex(replay) : pdf ? await pdfIndex() : markdownIndex();
+  const index = replay
+    ? await frozenIndex(replay)
+    : pdf
+      ? await pdfIndex()
+      : {
+          ...markdownIndex(),
+          sqliteDigest: await sqliteDigest(path.join(vault, dbFile)),
+        };
   const sql = watchSearchSql(openDb());
   assert.equal(index.generation, getDbVersion());
   const metadata = {
