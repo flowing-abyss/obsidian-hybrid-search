@@ -1,0 +1,171 @@
+// Run with tsx in a fresh process. Only the prepared vault and local E5 are used.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { cpus } from 'node:os';
+import path from 'node:path';
+import { workerSource } from './bench/identity.js';
+import {
+  benchEnv,
+  dbFile,
+  E5,
+  modelDigest,
+  nodeEntry,
+  readJson,
+  save,
+  sha,
+  timing,
+} from './bench/runtime.js';
+import { watchSearchSql } from './bench/sql.js';
+import { measure, type Query } from './science/metrics.js';
+
+const [dir, out, split = 'work', ...modes] = process.argv.slice(2);
+assert(
+  dir && out && ['work', 'control'].includes(split),
+  'tsx eval/science.ts DIR NEW_OUT [work|control] [fulltext semantic hybrid]',
+);
+const vault = path.resolve(dir, 'dataset');
+const manifestPath = path.resolve(dir, 'manifest.json');
+const manifest = readJson<{
+  name: string;
+  docs: number;
+  files: string;
+  queries: string;
+  split?: string;
+}>(manifestPath);
+const pdf = manifest.name.startsWith('pdf-');
+assert(
+  /^(?:qasper|pdf|paired|sample)-(?:dev|test|train)$|^(?:candidates|expanded|full)$/.test(
+    manifest.name,
+  ),
+);
+if (manifest.split) assert.equal(split, manifest.split === 'test' ? 'control' : 'work');
+assert(lstatSync(vault).isDirectory());
+const hash = createHash('sha256');
+const files = readdirSync(vault)
+  .filter((f) => !f.startsWith('.'))
+  .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+assert.equal(files.length, manifest.docs);
+for (const name of files) {
+  const file = path.join(vault, name);
+  assert(lstatSync(file).isFile() && name.endsWith(pdf ? '.pdf' : '.md'));
+  hash.update(name + '\t' + sha(readFileSync(file)) + '\n');
+}
+assert.equal(hash.digest('hex'), manifest.files, 'Changed vault');
+const queriesPath = path.resolve(dir, 'queries.json');
+assert.equal(sha(readFileSync(queriesPath)), manifest.queries);
+const queries = readJson<Query[]>(queriesPath).filter((q) => !q.split || q.split === split);
+assert(queries.length);
+assert(!existsSync(out), 'Choose a fresh result directory');
+mkdirSync(out, { recursive: true });
+process.env = benchEnv(vault, process.env, true);
+globalThis.fetch = () => Promise.reject(new Error('Offline benchmark'));
+const { implementation, indexer } = workerSource();
+const modelHash = await modelDigest(E5, 'quantized');
+assert(modelHash, 'Cache local E5 first');
+const { getCpuSessionOptions } = await import('../src/inference/inference-settings.js');
+const { activeModelName } = await import('../src/inference/embedder.js');
+const { openDb, closeDb, getDbVersion } = await import('../src/storage/db.js');
+const { bumpIndexVersion } = await import('../src/storage/index-state.js');
+const { search } = await import('../src/search/searcher.js');
+assert.equal(activeModelName(), 'local:' + E5);
+
+function markdownIndex() {
+  const raw = execFileSync(
+    process.execPath,
+    [...nodeEntry('eval/bench-index.ts'), 'ensure', indexer, '--offline'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+  return JSON.parse(raw) as { generation: number };
+}
+
+async function pdfIndex() {
+  const { createIndexService } = await import('../src/indexing/index-service.js');
+  const db = openDb();
+  const service = createIndexService();
+  const start = performance.now();
+  const changed = await service.reindex({ force: true }).finally(() => service.close());
+  const ms = performance.now() - start;
+  assert.deepEqual(changed.errors, []);
+  assert.equal(changed.indexed, files.length);
+  const vectors = db.prepare('SELECT count(*) FROM vec_chunks').pluck().get() as number;
+  assert(vectors > 0 && vectors === db.prepare('SELECT count(*) FROM chunks').pluck().get());
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  return {
+    generation: getDbVersion(),
+    vectors,
+    docs: files.length,
+    ms,
+    sqlite: statSync(path.join(vault, dbFile)).size,
+  };
+}
+
+try {
+  const index = pdf ? await pdfIndex() : markdownIndex();
+  const sql = watchSearchSql(openDb());
+  assert.equal(index.generation, getDbVersion());
+  const metadata = {
+    manifest: sha(readFileSync(manifestPath)),
+    modelHash,
+    implementation,
+    index,
+    split,
+    engine: process.version,
+    cpu: cpus()[0]?.model,
+    threads: getCpuSessionOptions()?.intraOpNumThreads ?? 'auto',
+  };
+  save(path.join(out, 'run.json'), metadata);
+  for (const mode of modes.length ? modes : ['fulltext', 'semantic', 'hybrid']) {
+    assert(mode === 'fulltext' || mode === 'semantic' || mode === 'hybrid');
+    const rows = [];
+    for (const q of queries) {
+      const scope = q.task === 'paper' ? q.path : undefined;
+      bumpIndexVersion();
+      sql.reset();
+      const start = performance.now();
+      const hits = await search(q.text, {
+        scope,
+        mode,
+        limit: 10,
+        anchors: true,
+        snippetLength: 300,
+      });
+      const ms = performance.now() - start;
+      sql.check(q.id);
+      if (mode !== 'fulltext') assert(sql.vectorRows > 0, 'Missing E5 rows ' + q.id);
+      if (scope) assert(hits.every((hit) => hit.path === scope));
+      const metrics = measure(q, hits);
+      const results = hits.map((hit) => {
+        const { path, score, primaryAnchorIndex, previewAnchors } = hit;
+        const { page, pages } = hit as { page?: number; pages?: number[] };
+        return {
+          page,
+          pages,
+          path,
+          score,
+          primaryAnchorIndex,
+          previewAnchors: previewAnchors?.map((a) => ({
+            kind: a.kind,
+            charStart: a.charStart,
+            charEnd: a.charEnd,
+          })),
+        };
+      });
+      rows.push({ id: q.id, group: q.group, task: q.task, lang: q.lang, metrics, results, ms });
+    }
+    assert.equal(index.generation, getDbVersion());
+    assert.equal(workerSource().implementation, implementation, 'Engine changed during run');
+    const latency = timing(rows.map((r) => r.ms));
+    save(path.join(out, mode + '.json'), {
+      ...metadata,
+      mode,
+      rows,
+      latency,
+      peakRssKiB: process.resourceUsage().maxRSS,
+    });
+    console.log(mode, latency.n, latency.p50);
+  }
+} finally {
+  closeDb();
+}
