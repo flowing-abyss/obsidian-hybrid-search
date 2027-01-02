@@ -13,7 +13,7 @@ import {
 import path from 'node:path';
 import { indexFingerprint, sha } from './runtime.js';
 
-export const inputs = [
+const inputs = [
   'package.json',
   'package-lock.json',
   'tsconfig.json',
@@ -24,6 +24,22 @@ export const inputs = [
   'eval/bench',
   'fixtures/multilingual/checksums.json',
 ];
+function omitted(name: string) {
+  return name === '__pycache__' || name === '.DS_Store';
+}
+
+export function dirtyInputs(root = process.cwd()) {
+  const changes = execFileSync(
+    // eslint-disable-next-line sonarjs/no-os-command-from-path -- Git is a benchmark prerequisite.
+    'git',
+    ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored=matching', '--', ...inputs],
+    { cwd: root, encoding: 'utf8' },
+  );
+  // Negative pathspecs with --ignored=matching can also list unrelated
+  // ignored directories. Filter the two non-input names after Git.
+  return changes.split('\0').some((line) => line && !line.split('/').some(omitted));
+}
+
 const platform = JSON.stringify([process.platform, process.arch, process.version]);
 
 // Unknown engine files count towards the index by default. Keep shared
@@ -55,7 +71,7 @@ export function capture(root = process.cwd()) {
     const stat = lstatSync(full);
     if (stat.isDirectory()) {
       for (const child of readdirSync(full)) {
-        if (child === '__pycache__' || child === '.DS_Store') continue;
+        if (omitted(child)) continue;
         collect(name + '/' + child);
       }
     } else {

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { updateBatch, type IndexStats } from './bench/batch.js';
 import { compareRuns } from './bench/compare.js';
-import { capture, inputs, withSnapshot } from './bench/identity.js';
+import { capture, dirtyInputs, withSnapshot } from './bench/identity.js';
 import type { BenchRun } from './bench/metrics.js';
 import { benchEnv, readJson, save, sha } from './bench/runtime.js';
 
@@ -92,18 +92,7 @@ const metadata = {
   committedTree: git('rev-parse', commit + ':src'),
   implementation,
   harness,
-  dirty: Boolean(
-    git(
-      'status',
-      '--porcelain',
-      '--untracked-files=all',
-      '--ignored=matching',
-      '--',
-      ...inputs,
-      ':!**/__pycache__/**',
-      ':!**/.DS_Store',
-    ),
-  ),
+  dirty: dirtyInputs(),
   compiled,
   environment: {
     node: process.version,

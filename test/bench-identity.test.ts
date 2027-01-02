@@ -11,8 +11,25 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { capture, matchesIndex, withSnapshot } from '../eval/bench/identity.js';
+import { capture, dirtyInputs, matchesIndex, withSnapshot } from '../eval/bench/identity.js';
 import { indexFingerprint } from '../eval/bench/runtime.js';
+
+it('ignores build artifacts but reports Git-ignored source changes', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'bench-git-'));
+  try {
+    // eslint-disable-next-line sonarjs/no-os-command-from-path -- Git is a benchmark prerequisite.
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    writeFileSync(path.join(root, '.gitignore'), 'dist/\ndataset*\n');
+    mkdirSync(path.join(root, 'dist'));
+    writeFileSync(path.join(root, 'dist', 'cli.js'), 'stale');
+    mkdirSync(path.join(root, 'src', 'search'), { recursive: true });
+    expect(dirtyInputs(root)).toBe(false);
+    writeFileSync(path.join(root, 'src/search/dataset.ts'), 'edit');
+    expect(dirtyInputs(root)).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function checkout() {
   const root = mkdtempSync(path.join(tmpdir(), 'bench-identity-'));
