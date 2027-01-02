@@ -1,6 +1,10 @@
-import { getDb, hasVecTable } from './db.js';
+import { getDb, getStoredEmbeddingDim, hasVecTable } from './db.js';
 import { hasPages } from './pdf-index.js';
 import { prepareRead } from './read-statement.js';
+
+export function hasIndexedPdf() {
+  return hasPages(getDb());
+}
 
 export function pdfCoverage() {
   const db = getDb();
@@ -16,7 +20,8 @@ export function pdfCoverage() {
 export function previousPdfInputs(path: string) {
   const db = getDb();
   const inputs = new Map<string, Float32Array>();
-  if (hasPages(db) && hasVecTable()) {
+  const dimension = getStoredEmbeddingDim();
+  if (dimension !== null && hasPages(db) && hasVecTable()) {
     const rows = db
       .prepare(
         `SELECT i.digest,v.embedding FROM notes n JOIN chunks c ON c.note_id=n.id
@@ -26,7 +31,7 @@ export function previousPdfInputs(path: string) {
       .iterate(path);
     for (const { digest, embedding } of rows as Iterable<{ digest: string; embedding: Buffer }>) {
       const copy = new Float32Array(Uint8Array.from(embedding).buffer);
-      if (copy.every(Number.isFinite)) inputs.set(digest, copy);
+      if (copy.length === dimension && copy.every(Number.isFinite)) inputs.set(digest, copy);
     }
   }
   return inputs;

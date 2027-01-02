@@ -384,7 +384,11 @@ async function prepareSource(
   // A later edit must not be suppressed by a failure from this source snapshot.
   const fingerprint = sourceFingerprint(run, stat);
   try {
-    return await prepareIndexSource(run, fullPath, contextLength, stat, raw, hash);
+    const preparation =
+      force && isPdf(fullPath) && run.reuseEmbeddings === undefined
+        ? { ...run, reuseEmbeddings: false }
+        : run;
+    return await prepareIndexSource(preparation, fullPath, contextLength, stat, raw, hash);
   } catch (error) {
     throw new SourcePreparationError(fingerprint, error);
   }

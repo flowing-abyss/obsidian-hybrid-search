@@ -431,3 +431,23 @@ describe('handleStdioLine — integration with real search', () => {
     assert.ok(paths.includes('alpha.md'), 'alpha.md has pkm tag and should appear');
   });
 });
+
+it('only sends PDF results to capable clients and forwards the explicit hybrid threshold', async () => {
+  const send = async (pdf?: boolean) => {
+    const fn = vi
+      .fn<SearchFunction>()
+      .mockResolvedValue([
+        { path: 'article.pdf', page: 3 } as Awaited<ReturnType<SearchFunction>>[number],
+      ]);
+    const response = parseResponse(
+      await processLine(
+        JSON.stringify({ id: 'p', query: 'test', options: { pdf, threshold: 0.3 } }),
+        fn,
+      ),
+    );
+    assert.equal(fn.mock.calls[0]?.[1]?.threshold, 0.3);
+    return response.results;
+  };
+  assert.deepEqual(await send(), []);
+  assert.deepEqual(await send(true), [{ path: 'article.pdf', page: 3 }]);
+});

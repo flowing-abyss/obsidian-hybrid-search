@@ -44,6 +44,7 @@ import {
   withDocumentReads,
 } from '../storage/document-text.js';
 import { getIndexVersion } from '../storage/index-state.js';
+import { hasIndexedPdf } from '../storage/pdf-queries.js';
 import {
   assertSearchStorageReady,
   createFuzzyTitleReader,
@@ -135,7 +136,20 @@ export interface SearchResult {
   primaryAnchorIndex?: number;
 }
 
+function documentFilter(options: SearchOptions, mode?: 'filter-only') {
+  const predicate = buildFilterPredicate(options, mode);
+  if (options.pdf !== false || !hasIndexedPdf()) return predicate;
+  const clause = "lower(substr(n.path,-4)) <> '.pdf'";
+  return {
+    ...predicate,
+    isEmpty: false,
+    sql: predicate.sql ? predicate.sql + ' AND ' + clause : clause,
+  };
+}
+
 export interface SearchOptions {
+  /** Legacy IPC clients can only render Markdown. Filter before taking top K. */
+  pdf?: boolean;
   mode?: 'hybrid' | 'semantic' | 'fulltext' | 'title';
   scope?: string | string[];
   limit?: number;
@@ -1128,7 +1142,7 @@ function cacheKey(input: string, options: SearchOptions): string {
   // Include reranker model so that changing RERANKER_MODEL invalidates the cache
   const rerankStr = options.rerank ? config.rerankerModel : '';
   const queriesStr = options.queries && options.queries.length > 1 ? options.queries.join('|') : '';
-  const anchorsStr = options.anchors ? 'a' : '';
+  const anchorsStr = (options.anchors ? 'a' : '') + (options.pdf === false ? 'm' : '');
   // Two-component version:
   //   getDbVersion() — shared via SQLite settings; any process that modifies the DB
   //                    bumps it, invalidating caches in all other processes.
@@ -1185,10 +1199,11 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     const fmStr = Array.isArray(options.frontmatter)
       ? options.frontmatter.join(',')
       : (options.frontmatter ?? '');
-    const key = `related\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
+    const key = `related${options.pdf === false ? 'm' : ''}\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
     const cached = cachedResults(key);
     if (cached) return cached;
     let related = searchRelated(resolvedPath, maxDepth, direction, snippetLength, linkType);
+    if (options.pdf === false) related = related.filter((r) => !isPdf(r.path));
     // Apply scope, tag, and frontmatter filters (related bypasses the normal pipeline)
     if (hasFilterValue(options.scope)) {
       related = related.filter((r) => matchesScopeFilter(r.path, options.scope!));
@@ -1231,7 +1246,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     !isPathLookup &&
     [options.frontmatter, options.tag, options.scope].some(hasFilterValue)
   ) {
-    const predicate = buildFilterPredicate(options, 'filter-only');
+    const predicate = documentFilter(options, 'filter-only');
     // Keep literal commas distinct from separators between multiple filter values.
     const key = JSON.stringify([
       'catalog',
@@ -1289,7 +1304,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
   // Built ONCE and threaded into every retrieval arm, so the filter narrows the pool
   // the query itself scans instead of trimming an already-truncated result list. A
   // narrow filter used to return nothing at a small limit for exactly that reason.
-  const predicate = buildFilterPredicate(options);
+  const predicate = documentFilter(options);
 
   if (isPathLookup) {
     results = await searchSimilar(resolvedPath, retrievalLimit, predicate);

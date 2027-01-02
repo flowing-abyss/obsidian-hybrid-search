@@ -3,6 +3,7 @@ import { getIndexingStatus } from '../indexing/indexer.js';
 import { activeModelName, useRemoteEmbeddings } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
 import { getIndexFailures, getStats } from '../storage/db.js';
+import { pdfCoverage } from '../storage/pdf-queries.js';
 
 export interface StatusPayloadOptions {
   contextLength: number;
@@ -21,6 +22,7 @@ export function buildStatusPayload({
   const indexingStatus = getIndexingStatus();
 
   return {
+    ...pdfCoverage(),
     total: stats.total,
     indexed: stats.indexed,
     // Notes with no body to embed — empty or frontmatter-only. They are still

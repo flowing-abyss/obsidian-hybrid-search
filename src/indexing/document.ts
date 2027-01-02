@@ -106,7 +106,7 @@ export async function prepareDocument(
           ]),
         )
         .digest('hex');
-    const prior = doc.pdf ? previousPdfInputs(relPath) : undefined;
+    const prior = doc.pdf && run.reuseEmbeddings !== false ? previousPdfInputs(relPath) : undefined;
     const rememberInput = (chunk: Chunk, input: string): void => {
       if (doc.pdf) pdfHashes.set(chunk, pdfKey(input));
       inputHashes.set(

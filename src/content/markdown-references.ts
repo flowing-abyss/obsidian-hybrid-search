@@ -190,8 +190,8 @@ function safeDecodePath(raw: string): string {
   }
 }
 
-function isMarkdownPath(value: string): boolean {
-  return path.posix.extname(value).toLowerCase() === '.md';
+function isDocumentPath(value: string): boolean {
+  return /\.(?:md|pdf)$/i.test(value);
 }
 
 function hasAnyExtension(value: string): boolean {
@@ -224,7 +224,7 @@ export function resolveMarkdownNoteLinks(
   for (const destination of destinations) {
     const candidate = resolveCandidate(normalizedFromPath, destination);
     if (!candidate) continue;
-    const candidates = isMarkdownPath(candidate)
+    const candidates = isDocumentPath(candidate)
       ? [candidate]
       : hasAnyExtension(candidate)
         ? []

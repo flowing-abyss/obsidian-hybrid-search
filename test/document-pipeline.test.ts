@@ -676,3 +676,63 @@ it('indexes a real PDF, resolves a short lexical page, reuses unchanged vectors 
   });
   rmSync(file);
 });
+
+it('preserves direct links, authentic page reads and the top Markdown hit for a legacy request', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { readDocuments } = await import('../src/search/searcher.js');
+  const pdf = 'Study.pdf';
+  const note = 'Nearby.md';
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(path.join(vault, pdf), makePdf('Clouds', 'Evidence evidence evidence'));
+  writeFileSync(
+    path.join(vault, note),
+    'See [[Study.pdf#page=2]] or [paper](Study.pdf#page=2). Our own evidence for this dispute.',
+  );
+  await storage.withTestIndexRun(async (run) => {
+    for (const name of [pdf, note])
+      assert.equal(await indexFile(run, path.join(vault, name), 512), 'indexed');
+  });
+  const [page] = await readDocuments([pdf], { page: 2, snippetLength: 8 });
+  assert.ok(page?.found);
+  assert.equal(page.content, 'Evidence');
+  assert.deepEqual(page.backlinks, [note]);
+  assert.deepEqual(page.markdownBacklinks, [note]);
+  await assert.rejects(readDocuments([pdf], { page: 3 }), /page 3/);
+  const hits = await search('evidence', { mode: 'fulltext', limit: 1 });
+  assert.equal(hits[0]?.path, pdf);
+  assert.equal(
+    (await search('evidence', { mode: 'fulltext', limit: 1, pdf: false }))[0]?.path,
+    note,
+  );
+  assert.equal((await search('evidence', { mode: 'fulltext', limit: 1 }))[0]?.page, 2);
+});
+
+it('cancels extraction, rejects a bad page, and can retry the same file', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { extractPdf } = await import('../src/content/pdf.js');
+  const data = makePdf('Page one', 'Page two');
+  const request = new AbortController();
+  const running = extractPdf(data, request.signal);
+  request.abort();
+  await assert.rejects(running, /aborted/i);
+  const { signal } = new AbortController();
+  await assert.rejects(extractPdf(data, signal, 3), /outside/);
+  assert.equal((await extractPdf(data, signal, 2)).pages[0]?.text, 'Page two');
+});
+
+it('refreshes all vectors on a forced PDF index even with the same model name', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'force.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(
+    file,
+    makePdf('First passage with more than a few words.', 'Remarkable second passage.'),
+  );
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    embed.mockClear();
+    assert.equal(await indexFile(run, file, 512, true), 'indexed');
+    assert.equal(embed.mock.calls.flatMap((call) => call[0]).length, 2);
+  });
+  rmSync(file);
+});

@@ -1,11 +1,12 @@
 import Table from 'cli-table3';
 import { Command } from 'commander';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import pc from 'picocolors';
+import { isPdf } from '../content/pdf.js';
 import { parseCliIntegerOption, parseCliNumberOption } from '../contracts/boundary-validation.js';
 import { getChunkPolicyStatus, getIndexContextLength } from '../indexing/chunk-policy.js';
 import { createIndexService, openIndexDatabase } from '../indexing/index-service.js';
@@ -14,7 +15,7 @@ import { activeModelName, primeEmbeddingDim } from '../inference/embedder.js';
 import { MAX_CPU_THREADS, saveCpuThreads } from '../inference/inference-settings.js';
 import { enableModelDownloadProgress } from '../inference/model-download-progress.js';
 import { config } from '../runtime/config.js';
-import { isAmbiguousNotePathError, readNotes, search } from '../search/searcher.js';
+import { isAmbiguousNotePathError, readDocuments, search } from '../search/searcher.js';
 import {
   applyDbConfigDefaults,
   closeDb,
@@ -38,7 +39,7 @@ import { ensureMcpServer, formatMcpInfo, getMcpStatus, stopMcpServer } from './m
 import { buildStatusPayload } from './status-payload.js';
 import { handleStdioLine } from './stdio-server.js';
 
-const execAsync = promisify(exec);
+const execAsync = promisify(execFile);
 
 /**
  * Read the package version from the nearest package.json above this module.
@@ -106,26 +107,45 @@ function truncateAtWord(text: string, maxLen: number): string {
   return (lastSpace > maxLen * 0.7 ? cut.slice(0, lastSpace) : cut) + '...';
 }
 
-async function openInObsidian(vaultPath: string, notePaths: string[]): Promise<void> {
-  const vaultName = path.basename(vaultPath);
-  const obsidianPath =
+async function openInObsidian(
+  vaultPath: string,
+  results: { path: string; page?: number }[],
+): Promise<void> {
+  const vault = 'vault=' + path.basename(vaultPath);
+  const executable =
     process.platform === 'darwin'
       ? '/Applications/Obsidian.app/Contents/MacOS/obsidian'
       : 'obsidian';
-
-  for (const notePath of notePaths) {
-    if (!notePath) continue;
-    const normalizedPath = notePath.normalize('NFC');
-    const escapedPath = normalizedPath.replace(/"/g, '\\"');
-    const cmd = `"${obsidianPath}" open "vault=${vaultName}" "path=${escapedPath}" newtab`;
-
+  for (const result of results) {
+    const file = result.path.normalize('NFC');
+    if (!file) continue;
+    const page = result.page;
+    if (page && Number.isSafeInteger(page) && page > 0 && isPdf(file)) {
+      // The CLI's open command treats #page= as part of the filename. Only
+      // base64 data enters the fixed script; vault names travel as argv.
+      const encoded = Buffer.from(file).toString('base64');
+      const code = `(async()=>{const f=app.vault.getFileByPath(new TextDecoder().decode(Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))));if(!f)throw Error('Missing PDF');await app.workspace.getLeaf('tab').openFile(f,{eState:{subpath:'#page=${page}'}});return 'ohs-opened'})()`;
+      try {
+        const { stdout } = await execAsync(executable, [vault, 'eval', 'code=' + code], {
+          timeout: 10000,
+        });
+        if (stdout.includes('ohs-opened')) continue;
+      } catch {
+        // Older hosts can still open the file through the normal command.
+      }
+      console.error(`Page navigation unavailable. Open [[${file}#page=${page}]]`);
+    }
     try {
-      await execAsync(cmd);
-    } catch (err) {
+      const { stdout } = await execAsync(executable, [vault, 'open', 'path=' + file, 'newtab'], {
+        timeout: 10000,
+      });
+      if (/^Error:/m.test(stdout)) throw new Error('Obsidian could not open this file');
+    } catch (error) {
       console.error(
-        `Failed to open ${notePath}:`,
-        err instanceof Error ? err.message : String(err),
+        `Failed to open ${file}:`,
+        error instanceof Error ? error.message : String(error),
       );
+      process.exitCode = 1;
     }
   }
 }
@@ -320,12 +340,13 @@ function printSearchTable(
   });
 
   for (const r of results) {
+    const location = r.page ? r.path + '#page=' + r.page : r.path;
     const row = [];
     if (!filterOnlyMode) row.push(colorScore(r.score));
     row.push(
       hasSnippets
-        ? wrapPathForTable(r.path, layout.pathColumnWidth - 2)
-        : truncatePathMiddle(r.path, layout.pathColumnWidth - 2),
+        ? wrapPathForTable(location, layout.pathColumnWidth - 2)
+        : truncatePathMiddle(location, layout.pathColumnWidth - 2),
     );
     if (extended && hasSnippets) {
       row.push(
@@ -574,10 +595,7 @@ program
     if (opts.related) {
       printRelatedTable(results, opts.extended ?? false);
       if (opts.open) {
-        await openInObsidian(
-          config.vaultPath,
-          results.map((r) => r.path),
-        );
+        await openInObsidian(config.vaultPath, results);
       }
       return;
     }
@@ -585,10 +603,7 @@ program
     printSearchTable(results, opts.extended ?? false, isFilterOnlyMode);
 
     if (opts.open) {
-      await openInObsidian(
-        config.vaultPath,
-        results.map((r) => r.path),
-      );
+      await openInObsidian(config.vaultPath, results);
     }
   });
 
@@ -683,6 +698,8 @@ function readRaw(paths: string[]): void {
       continue;
     }
     statNoteSource(config.vaultPath, fullPath);
+    if (isPdf(notePath))
+      throw new Error('Binary PDF output is disabled. Use ohs read with --page instead.');
     const raw = readFileSync(fullPath, 'utf-8');
     process.stdout.write(raw);
     if (!raw.endsWith('\n')) process.stdout.write('\n');
@@ -693,13 +710,20 @@ program
   .command('read <paths...>')
   .description('Read note(s) by vault-relative path and print enriched content')
   .option('--snippet-length <n>', 'Max characters of content per note')
+  .option('--page <n>', 'Physical PDF page, starting at 1 (default 1)')
   .option('--no-related', 'Skip links and backlinks lookup')
   .option('--json', 'Output as JSON')
   .option('--raw', 'Output raw file content from vault (with frontmatter, no DB lookup)')
   .action(
     async (
       paths: string[],
-      opts: { snippetLength?: string; related: boolean; json?: boolean; raw?: boolean },
+      opts: {
+        page?: string;
+        snippetLength?: string;
+        related: boolean;
+        json?: boolean;
+        raw?: boolean;
+      },
     ) => {
       if (opts.raw) {
         readRaw(paths);
@@ -718,7 +742,11 @@ program
 
       await init();
 
-      const results = readNotes(paths, {
+      const results = await readDocuments(paths, {
+        page:
+          opts.page === undefined
+            ? undefined
+            : parseCliIntegerOption('--page', opts.page, { min: 1 }),
         snippetLength,
         related: opts.related,
       });
@@ -821,7 +849,7 @@ const serveCommand = program
         // correctly regardless of arrival order.
         void handleStdioLine(
           line,
-          search,
+          (query, options) => search(query, { ...options, pdf: options?.pdf === true }),
           (s) => process.stdout.write(s + '\n'),
           async () => {
             const contextLength = await getIndexContextLength();
