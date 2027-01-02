@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, it, vi } from 'vitest';
 import { parseAliasField, parseInlineTags, parseWikilinks } from '../src/content/note-extractor.js';
+import { digest } from '../src/storage/document-text.js';
 import { bumpIndexVersion } from '../src/storage/index-state.js';
 
 // chokidar is imported by indexer at module load — mock it to avoid real watchers.
@@ -71,13 +72,15 @@ describe('indexFile embedding projection failures', () => {
 
     assert.equal(result, 'indexed');
     const note = getDb()
-      .prepare('SELECT id, content FROM notes WHERE path = ?')
-      .get('idx-body-relative-prefix.md') as { id: number; content: string };
+      .prepare('SELECT id, content_hash FROM notes WHERE path = ?')
+      .get('idx-body-relative-prefix.md') as { id: number; content_hash: string };
     const rows = getDb()
-      .prepare('SELECT text, embedding_status FROM chunks WHERE note_id = ? ORDER BY chunk_index')
-      .all(note.id) as Array<{ text: string; embedding_status: string }>;
-    assert.equal(note.content, body);
-    assert.deepEqual(rows, [{ text: body, embedding_status: 'ok' }]);
+      .prepare(
+        'SELECT start,end, embedding_status FROM chunks WHERE note_id = ? ORDER BY chunk_index',
+      )
+      .all(note.id) as Array<{ start: number; end: number; embedding_status: string }>;
+    assert.equal(note.content_hash, digest(body));
+    assert.deepEqual(rows, [{ start: 0, end: body.length, embedding_status: 'ok' }]);
     const projected = detailedSpy.mock.calls.at(-1)?.[0][0];
     assert.ok(projected);
     assert.ok(Array.from(projected).length <= 100);
@@ -169,13 +172,15 @@ describe('indexFile embedding projection failures', () => {
     const result = await indexFile(path.join(vaultDir, 'idx-prefix-overflow.md'), 512);
     assert.equal(result, 'indexed');
     const note = getDb()
-      .prepare('SELECT id, content FROM notes WHERE path = ?')
-      .get('idx-prefix-overflow.md') as { id: number; content: string };
+      .prepare('SELECT id, content_hash FROM notes WHERE path = ?')
+      .get('idx-prefix-overflow.md') as { id: number; content_hash: string };
     const rows = getDb()
-      .prepare('SELECT text, embedding_status FROM chunks WHERE note_id = ? ORDER BY chunk_index')
-      .all(note.id) as Array<{ text: string; embedding_status: string }>;
-    assert.equal(note.content, body);
-    assert.deepEqual(rows, [{ text: body, embedding_status: 'ok' }]);
+      .prepare(
+        'SELECT start,end, embedding_status FROM chunks WHERE note_id = ? ORDER BY chunk_index',
+      )
+      .all(note.id) as Array<{ start: number; end: number; embedding_status: string }>;
+    assert.equal(note.content_hash, digest(body));
+    assert.deepEqual(rows, [{ start: 0, end: body.length, embedding_status: 'ok' }]);
     const projected = detailedSpy.mock.calls.at(-1)?.[0][0];
     assert.ok(projected);
     assert.equal(projected?.endsWith(`\n${body}`), true);
@@ -205,9 +210,11 @@ describe('indexFile embedding projection failures', () => {
       id: number;
     };
     const rows = getDb()
-      .prepare('SELECT text, embedding_status FROM chunks WHERE note_id = ? ORDER BY chunk_index')
-      .all(note.id) as Array<{ text: string; embedding_status: string }>;
-    assert.deepEqual(rows, [{ text: body, embedding_status: 'failed' }]);
+      .prepare(
+        'SELECT start,end, embedding_status FROM chunks WHERE note_id = ? ORDER BY chunk_index',
+      )
+      .all(note.id) as Array<{ start: number; end: number; embedding_status: string }>;
+    assert.deepEqual(rows, [{ start: 0, end: body.length, embedding_status: 'failed' }]);
     assert.equal(detailedSpy.mock.calls.length - callsBefore, 1);
   });
 });

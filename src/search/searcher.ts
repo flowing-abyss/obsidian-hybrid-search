@@ -29,7 +29,6 @@ import {
   getDbVersion,
   getLinksForPaths,
   getMarkdownLinksForPaths,
-  getMatchingNotesByFrontmatter,
   getNoteByPath,
   getOutgoingLinksForPaths,
   getStoredModel,
@@ -37,20 +36,24 @@ import {
   hasVecTable,
   resolveNotePath,
 } from '../storage/db.js';
+import {
+  readDependencies,
+  takeLargeDocument,
+  withDocumentReads,
+} from '../storage/document-text.js';
 import { getIndexVersion } from '../storage/index-state.js';
 import {
   assertSearchStorageReady,
   createFuzzyTitleReader,
-  createNoteContentReader,
   createVectorReader,
   findExactAliasRows,
-  findSnippetHeading,
   listNoteIdentities,
   prepareBm25Rows,
-  readChunksForPaths,
   readFirstChunkTexts,
+  readFragment,
   readNoteContent,
   readNoteIdentity,
+  readSnippetChunk,
   readSnippetContents,
   readWikiContextNotes,
 } from '../storage/search-queries.js';
@@ -153,6 +156,11 @@ export interface SearchOptions {
 }
 
 interface RawResult {
+  loadVector?: (result: RawResult) => void;
+  previewVector?: { load: (result: RawResult) => void; last: boolean };
+  loadLexical?: (result: RawResult) => void;
+
+  location?: import('../storage/search-queries.js').PageMatch;
   path: string;
   title: string;
   tags: string;
@@ -160,6 +168,7 @@ interface RawResult {
   aliases?: string | null;
   snippet: string;
   score: number;
+  hit?: { heading: number; start: number; end: number; offset: number };
   chunkText?: string; // best chunk text for reranker input
   scores: {
     semantic?: number;
@@ -191,22 +200,6 @@ function applyThreshold(results: RawResult[], threshold: number): RawResult[] {
   return results.filter((r) => r.score >= threshold);
 }
 
-function applyTagFilter(results: RawResult[], tag: string | string[]): RawResult[] {
-  const allowedPaths = filterNotePathsByTag(
-    results.map((result) => result.path),
-    tag,
-  );
-  return results.filter((result) => allowedPaths.has(result.path));
-}
-
-function applyFrontmatterFilter(results: RawResult[], frontmatter: string | string[]): RawResult[] {
-  const allowedPaths = filterNotePathsByFrontmatter(
-    results.map((result) => result.path),
-    frontmatter,
-  );
-  return results.filter((result) => allowedPaths.has(result.path));
-}
-
 function toSearchResult(r: RawResult): SearchResult {
   const tags = getParsedTags(r);
   const aliases = parseAliases(r.aliases);
@@ -214,7 +207,7 @@ function toSearchResult(r: RawResult): SearchResult {
   if (r.scores.semantic != null) matchedBy.push('semantic');
   if (r.scores.bm25 != null) matchedBy.push('bm25');
   if (r.scores.fuzzy_title != null) matchedBy.push('title');
-  const { chunkText: _chunkText, ...rest } = r;
+  const { hit: _hit, chunkText: _chunkText, location: _location, ...rest } = r;
   return {
     ...rest,
     tags,
@@ -280,6 +273,7 @@ export function searchBm25(
   snippetLength = 300,
   buildAnchors = false,
   predicate?: FilterPredicate,
+  defer = false,
 ): RawResult[] {
   const readRows = prepareBm25Rows(
     limit,
@@ -297,37 +291,50 @@ export function searchBm25(
     // match for every other term in the query.
     const rows = readRows(toFtsQuery(query, 'OR'));
 
-    const results: RawResult[] = rows.map((row) => ({
-      path: row.path,
-      title: row.title ?? '',
-      tags: row.tags ?? '[]',
-      aliases: row.aliases,
-      snippet: stripSnippetMarkers(row.snippet ?? '', SNIPPET_MARK_START, SNIPPET_MARK_END),
-      score: Math.max(0, Math.abs(row.rank) / (1 + Math.abs(row.rank))),
-      scores: {
-        bm25: Math.max(0, Math.abs(row.rank) / (1 + Math.abs(row.rank))),
-      },
-    }));
-    // Enrich BM25 snippets with heading breadcrumb and/or build anchor data.
-    // Skip when neither is needed (snippetLength=0 and buildAnchors=false).
-    if (snippetLength > 0 || buildAnchors) {
-      const chunkDataMap = getChunkDataForBm25Results(results);
-      for (let i = 0; i < results.length; i++) {
-        const result = results[i]!;
-        const data = chunkDataMap.get(result.path);
-        if (data) {
-          if (snippetLength > 0 && data.headingPath) {
-            result.snippet = `${data.headingPath}\n${result.snippet}`;
+    const results: RawResult[] = rows.map((row) => {
+      const score = Math.abs(row.rank) / (1 + Math.abs(row.rank));
+      return {
+        path: row.path,
+        title: row.title ?? '',
+        tags: row.tags ?? '[]',
+        aliases: row.aliases,
+        snippet: '',
+        score,
+        scores: { bm25: score },
+        loadLexical: (result) => {
+          // A zero semantic score can still supply the last preview when
+          // only an earlier reformulation matched the lexical index.
+          const keepVector = result.scores.semantic || result.previewVector?.last;
+          if ((!snippetLength || keepVector) && !buildAnchors) return;
+          const { snippet, location, offset } = row.render();
+          if (location) result.location = location;
+          const clean = stripSnippetMarkers(snippet, SNIPPET_MARK_START, SNIPPET_MARK_END);
+          // A title or alias hit has no marked body token. Keep its verified
+          // opening preview as the navigation target.
+          const data =
+            offset >= 0 || (snippet && !snippet.includes(SNIPPET_MARK_START))
+              ? snippetChunk(row.path, offset >= 0 ? offset : snippet.search(/\S/))
+              : undefined;
+          if (!keepVector) {
+            const heading = snippetLength && data?.headingPath ? data.headingPath + '\n' : '';
+            result.snippet = heading + clean;
+            // Keep the full original input for the reranker. The display cap is
+            // applied only after ranking and must not hide a late match.
+            const end = snippet.indexOf(SNIPPET_MARK_END);
+            if (end > 0)
+              result.hit = {
+                heading: heading.length,
+                start: snippet.indexOf(SNIPPET_MARK_START),
+                end: end - SNIPPET_MARK_START.length,
+                offset,
+              };
           }
-          if (buildAnchors) {
-            // Use the still-marked raw snippet (positioned near the match) for matchText,
-            // not the full chunk — the sentinel markers pin down which line is the real hit.
-            const rawSnippet = (rows[i]!.snippet ?? '').replace(/\.\.\./g, '');
+          if (buildAnchors && data) {
             result.bm25Anchor = {
               kind: 'bm25',
               headingPath: data.headingPath,
               matchText: buildMatchTextFromMarkedSnippet(
-                rawSnippet,
+                snippet.replace(/\.\.\./g, ''),
                 SNIPPET_MARK_START,
                 SNIPPET_MARK_END,
               ),
@@ -335,13 +342,34 @@ export function searchBm25(
               charEnd: data.charEnd,
             };
           }
-        }
-      }
+        },
+      };
+    });
+    if (!defer) {
+      for (const result of results) loadMatch(result);
     }
     return results;
   } catch {
     return [];
   }
+}
+
+// Ranking uses identities and scores only. Resolve source versions at the last
+// point before a renderer or a reranker actually consumes the candidate text.
+function loadMatch(result: RawResult, reranking = false) {
+  // Across reformulations, display the last semantic match. The model
+  // consumes the first contributing result's chunk, or the usual first
+  // chunk fallback if that result was lexical only.
+  if (result.previewVector) {
+    if (reranking) result.loadVector?.(result);
+    const firstText = result.chunkText;
+    result.previewVector.load(result);
+    result.chunkText = firstText;
+  } else result.loadVector?.(result);
+  result.loadLexical?.(result);
+  delete result.previewVector;
+  delete result.loadVector;
+  delete result.loadLexical;
 }
 
 function buildTrigramOrQuery(text: string): string {
@@ -488,180 +516,43 @@ function formatChunkSnippet(
   return `${headingPath}\n${continuationPrefix}${body}`;
 }
 
-/**
- * Look up the heading_path for the section containing the given BM25 snippet text.
- *
- * Strategy 1 — chunk lookup: works when the note was split into section chunks
- * (contextLength < note size). Finds the chunk whose text contains the snippet key.
- *
- * Strategy 2 — content scan fallback: used when the entire note is stored as one
- * chunk (large-context models like OpenAI text-embedding-3-small fit whole notes).
- * Finds the snippet position in notes.content, then walks backwards to build the
- * heading chain from surrounding headings.
- */
-function getHeadingPathForSnippet(notePath: string, snippetText: string): string | null {
-  assertSearchStorageReady();
-  const clean = snippetText
-    .replace(/^\.\.\./, '')
-    .replace(/\.\.\.$/, '')
-    .trim();
-  if (clean.length < 15) return null;
-  const key = clean.slice(0, 60);
-
-  // Strategy 1: chunk-based lookup
-  try {
-    const row = findSnippetHeading(notePath, key);
-    if (row?.heading_path) return row.heading_path;
-  } catch {
-    // heading_path column may not exist yet (pre-reindex) — fall through to strategy 2
+function capSnippet(text: string, limit: number, hit: RawResult['hit']): string {
+  if (!limit) return '';
+  if (hit && hit.heading + hit.end > limit) {
+    const length = hit.end - hit.start;
+    const keep = hit.heading + length <= limit ? hit.heading : 0;
+    let from =
+      hit.heading + Math.max(0, hit.start - Math.floor(Math.max(0, limit - keep - length) / 2));
+    if (from && text.codePointAt(from - 1)! > 0xffff) from++;
+    text = text.slice(0, keep) + text.slice(from);
   }
+  return text.slice(0, text.codePointAt(limit - 1)! > 0xffff ? limit - 1 : limit);
+}
 
-  // Strategy 2: scan note content up to the snippet position
-  const note = readNoteContent(notePath);
-  if (!note?.content) return null;
+function snippetChunk(path: string, offset: number) {
+  const row = readSnippetChunk(path, offset);
+  if (!row || 'headingPath' in row) return row;
+  return {
+    headingPath: getHeadingPathFromContent(row.throughLine),
+    charStart: row.charStart,
+    charEnd: row.charEnd,
+  };
+}
 
-  const pos = note.content.indexOf(key);
-  if (pos === -1) return null;
-
-  const before = note.content.slice(0, pos);
+function getHeadingPathFromContent(before: string): string | null {
   const headingSlots: (string | null)[] = [null, null, null, null, null, null];
+  // Follow splitBySections even for a section it skipped as too short.
+  let insideCodeFence = false;
   for (const line of before.split('\n')) {
-    const heading = parseMarkdownHeadingLine(line);
-    if (heading) {
-      headingSlots[heading.level - 1] = `${heading.marker} ${heading.text}`;
-      for (let i = heading.level; i < 6; i++) headingSlots[i] = null;
-    }
-  }
-  const chain = headingSlots.filter((s): s is string => s !== null);
-  return chain.length > 0 ? chain.join(' > ') : null;
-}
-
-type Bm25ChunkData = {
-  headingPath: string | null;
-  chunkText: string;
-  charStart: number | null;
-  charEnd: number | null;
-};
-
-function getChunkDataForBm25Results(results: RawResult[]): Map<string, Bm25ChunkData> {
-  if (results.length === 0) return new Map();
-
-  assertSearchStorageReady();
-  const snippetKeys = getSnippetKeysForHeadingLookup(results);
-  if (snippetKeys.size === 0) return new Map();
-
-  const uniquePaths = Array.from(new Set(snippetKeys.keys()));
-
-  try {
-    const rows = readChunksForPaths(uniquePaths);
-
-    const chunkData = matchChunkDataFromRows(rows, snippetKeys);
-    fillMissingChunkData(chunkData, snippetKeys);
-    return chunkData;
-  } catch {
-    const fallback = new Map<string, Bm25ChunkData>();
-    for (const result of results) {
-      const key = snippetKeys.get(result.path) ?? '';
-      const headingPath = getHeadingPathForSnippet(result.path, result.snippet);
-      if (headingPath) {
-        fallback.set(result.path, { headingPath, chunkText: key, charStart: null, charEnd: null });
-      }
-    }
-    return fallback;
-  }
-}
-
-function getSnippetKeysForHeadingLookup(results: RawResult[]): Map<string, string> {
-  const snippetKeys = new Map<string, string>();
-  for (const result of results) {
-    const clean = result.snippet
-      .replace(/^\.\.\./, '')
-      .replace(/\.\.\.$/, '')
-      .trim();
-    if (clean.length < 15) continue;
-    snippetKeys.set(result.path, clean.slice(0, 60));
-  }
-  return snippetKeys;
-}
-
-function matchChunkDataFromRows(
-  rows: Array<{
-    path: string;
-    heading_path: string | null;
-    text: string;
-    char_start: number | null;
-    char_end: number | null;
-  }>,
-  snippetKeys: Map<string, string>,
-): Map<string, Bm25ChunkData> {
-  const result = new Map<string, Bm25ChunkData>();
-  for (const row of rows) {
-    const key = snippetKeys.get(row.path);
-    if (!key || !row.text.includes(key)) continue;
-
-    const existing = result.get(row.path);
-    // Don't replace a heading-path match with a null-heading one (prefer heading context)
-    if (existing?.headingPath) continue;
-
-    result.set(row.path, {
-      headingPath: row.heading_path ?? null,
-      chunkText: row.text,
-      charStart: row.char_start ?? null,
-      charEnd: row.char_end ?? null,
-    });
-  }
-  return result;
-}
-
-function fillMissingChunkData(
-  chunkData: Map<string, Bm25ChunkData>,
-  snippetKeys: Map<string, string>,
-): void {
-  const readContent = createNoteContentReader();
-  for (const [notePath, key] of snippetKeys) {
-    if (chunkData.has(notePath)) continue;
-    const note = readContent(notePath);
-    if (!note?.content) continue;
-    // Set data even when there's no heading before the match (headingPath may be null)
-    if (!note.content.includes(key)) continue;
-    const headingPath = getHeadingPathFromContent(note.content, key);
-    chunkData.set(notePath, { headingPath, chunkText: key, charStart: null, charEnd: null });
-  }
-}
-
-function getHeadingPathFromContent(content: string, key: string): string | null {
-  const pos = content.indexOf(key);
-  if (pos === -1) return null;
-
-  const before = content.slice(0, pos);
-  const headingSlots: (string | null)[] = [null, null, null, null, null, null];
-  for (const line of before.split('\n')) {
-    const heading = parseMarkdownHeadingLine(line);
-    if (!heading) continue;
-    headingSlots[heading.level - 1] = `${heading.marker} ${heading.text}`;
-    for (let i = heading.level; i < 6; i++) headingSlots[i] = null;
+    if (/^(`{3,}|~{3,})/.test(line)) insideCodeFence = !insideCodeFence;
+    const match = !insideCodeFence ? /^(#{1,6})\s+/.exec(line) : null;
+    if (!match) continue;
+    const level = match[1]!.length;
+    headingSlots[level - 1] = line.trimEnd();
+    for (let i = level; i < 6; i++) headingSlots[i] = null;
   }
   const chain = headingSlots.filter((heading): heading is string => heading !== null);
   return chain.length > 0 ? chain.join(' > ') : null;
-}
-
-function parseMarkdownHeadingLine(
-  line: string,
-): { level: number; marker: string; text: string } | null {
-  const trimmed = line.trim();
-  let level = 0;
-  while (level < 6 && trimmed[level] === '#') level++;
-  if (level === 0 || !isMarkdownWhitespace(trimmed[level] ?? '')) return null;
-
-  let textStart = level + 1;
-  while (textStart < trimmed.length && isMarkdownWhitespace(trimmed[textStart]!)) textStart++;
-  const text = trimmed.slice(textStart);
-  if (!text) return null;
-  return { level, marker: '#'.repeat(level), text };
-}
-
-function isMarkdownWhitespace(char: string): boolean {
-  return char === ' ' || char === '\t' || char === '\r' || char === '\n' || char === '\f';
 }
 
 /**
@@ -669,7 +560,7 @@ function isMarkdownWhitespace(char: string): boolean {
  *   the "already known" set for a similarity lookup.
  */
 function searchVector(
-  queryEmbedding: Float32Array,
+  queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
   limit: number,
   predicate?: FilterPredicate,
@@ -697,16 +588,25 @@ function searchVector(
           title: row.title ?? '',
           tags: row.tags ?? '[]',
           aliases: row.aliases,
-          snippet: formatChunkSnippet(row.heading_path, row.chunk_text, row.chunk_index > 0),
-          chunkText: row.chunk_text,
+          snippet: '',
           score: similarity,
           scores: { semantic: similarity },
-          semanticAnchor: {
-            kind: 'semantic' as const,
-            headingPath: row.heading_path ?? null,
-            matchText: buildMatchText(row.chunk_text),
-            charStart: row.char_start ?? null,
-            charEnd: row.char_end ?? null,
+          loadVector: (result: RawResult) => {
+            const fragment = readFragment(row);
+            if (!fragment) return;
+            result.snippet = formatChunkSnippet(
+              fragment.heading,
+              fragment.text,
+              row.chunk_index > 0,
+            );
+            result.chunkText = fragment.text;
+            result.semanticAnchor = {
+              kind: 'semantic',
+              headingPath: fragment.heading,
+              matchText: buildMatchText(fragment.text),
+              charStart: row.char_start ?? null,
+              charEnd: row.char_end ?? null,
+            };
           },
         };
       });
@@ -732,16 +632,15 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
       const existing = scores.get(result.path);
       if (existing) {
         existing.rrfScore += rrfScore;
-        // Merge score details, prefer semantic snippet
         if (result.scores.semantic !== undefined) {
-          existing.result.snippet = result.snippet;
+          if (result.loadVector)
+            existing.result.previewVector = { load: result.loadVector, last: true };
           existing.result.scores.semantic = result.scores.semantic;
-          if (result.semanticAnchor) existing.result.semanticAnchor = result.semanticAnchor;
         }
         if (result.scores.bm25 !== undefined) {
+          if (existing.result.previewVector) existing.result.previewVector.last = false;
+          existing.result.loadLexical = result.loadLexical;
           existing.result.scores.bm25 = result.scores.bm25;
-          if (!existing.result.scores.semantic) existing.result.snippet = result.snippet;
-          if (result.bm25Anchor) existing.result.bm25Anchor = result.bm25Anchor;
         }
         if (result.scores.fuzzy_title !== undefined) {
           existing.result.scores.fuzzy_title = result.scores.fuzzy_title;
@@ -772,20 +671,20 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
 // ─── Graph traversal ─────────────────────────────────────
 
 /** Get the first maxChars characters of a note's content as a fallback snippet. */
+function openingSnippet(content: string, title: string, maxChars: number) {
+  return (
+    capSnippet(content, maxChars, undefined).trim() || capSnippet(title, maxChars, undefined).trim()
+  );
+}
+
 function getSnippetFallbacks(notePaths: string[], maxChars: number): Map<string, string> {
   if (notePaths.length === 0 || maxChars <= 0) return new Map();
 
   assertSearchStorageReady();
   const uniquePaths = Array.from(new Set(notePaths));
-  const rows = readSnippetContents(uniquePaths);
+  const rows = readSnippetContents(uniquePaths, maxChars);
 
-  return new Map(
-    rows.map((row) => {
-      const contentSnippet = row.content ? row.content.slice(0, maxChars).trim() : '';
-      const titleSnippet = row.title ? row.title.slice(0, maxChars).trim() : '';
-      return [row.path, contentSnippet || titleSnippet];
-    }),
-  );
+  return new Map(rows.map((row) => [row.path, openingSnippet(row.content, row.title, maxChars)]));
 }
 
 function getContextAroundMatch(
@@ -1090,10 +989,38 @@ class LRUCache<V> {
   }
 }
 
-const searchCache = new LRUCache<SearchResult[]>(100);
+// Limit what each of the 100 cache entries may retain from a catalog listing.
+// This budget never limits the rows returned to the caller.
+const MAX_CACHED_CATALOG_ROWS = 1000;
+const searchCache = new LRUCache<{ results: SearchResult[]; sources: Map<string, string> }>(100);
+function cachedResults(key: string) {
+  const item = searchCache.get(key);
+  if (!item) return;
+  const reader = createNoteSourceReader(config.vaultPath);
+  try {
+    for (const [path, fingerprint] of item.sources)
+      if (!fingerprint || reader.fingerprint(path) !== fingerprint) return;
+  } catch {
+    return;
+  }
+  return item.results;
+}
+// V8 slices and concatenations can pin the complete verified file long
+// after the read burst expires. Copy just the strings kept in the result LRU.
+function detached(value: string) {
+  return Buffer.from(value, 'utf16le').toString('utf16le');
+}
 
-/** Ceiling used when the caller asks for "no limit" (limit === 0). Mirrors the
- *  filter-only branch's FETCH_ALL so both paths cap the vault the same way. */
+function cacheResults(key: string, results: SearchResult[]) {
+  const sources = readDependencies();
+  if (!sources) return;
+  for (const result of results) {
+    if (result.snippet) result.snippet = detached(result.snippet);
+  }
+  searchCache.set(key, { results, sources });
+}
+
+/** Ranked searches still need a finite retrieval pool for limit === 0. */
 const UNLIMITED_RESULTS = 10000;
 
 function cacheKey(input: string, options: SearchOptions): string {
@@ -1113,8 +1040,17 @@ function cacheKey(input: string, options: SearchOptions): string {
   return `v${getDbVersion()}_${getIndexVersion()}\0${activeModelName()}\0${getStoredModel()}\0${input}\0${options.mode ?? ''}\0${scopeStr}\0${options.limit ?? ''}\0${options.threshold ?? ''}\0${tagStr}\0${fmStr}\0${options.snippetLength ?? ''}\0${options.notePath ?? ''}\0${rerankStr}\0${queriesStr}\0${anchorsStr}`;
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- primary search entry-point; complexity is inherent in the multi-mode, multi-filter pipeline
 export async function search(input: string, options: SearchOptions = {}): Promise<SearchResult[]> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const version = getDbVersion();
+    const generation = getIndexVersion();
+    const results = await withDocumentReads(() => runSearch(input, options));
+    if (getDbVersion() === version && generation === getIndexVersion()) return results;
+  }
+  throw new Error('The index changed repeatedly during search. Retry the query.');
+}
+// eslint-disable-next-line sonarjs/cognitive-complexity -- primary search entry-point; complexity is inherent in the multi-mode, multi-filter pipeline
+async function runSearch(input: string, options: SearchOptions): Promise<SearchResult[]> {
   const mode = options.mode ?? 'hybrid';
   const limit = options.limit ?? 10;
   const threshold = options.threshold ?? 0.0;
@@ -1152,7 +1088,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
       ? options.frontmatter.join(',')
       : (options.frontmatter ?? '');
     const key = `related\0v${getDbVersion()}_${getIndexVersion()}\0${resolvedPath}\0${maxDepth}\0${direction}\0${linkType}\0${snippetLength}\0${scopeStr}\0${tagStr}\0${fmStr}`;
-    const cached = searchCache.get(key);
+    const cached = cachedResults(key);
     if (cached) return cached;
     let related = searchRelated(resolvedPath, maxDepth, direction, snippetLength, linkType);
     // Apply scope, tag, and frontmatter filters (related bypasses the normal pipeline)
@@ -1188,79 +1124,44 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     related.forEach((r, i) => {
       r.rank = i + 1;
     });
-    searchCache.set(key, related);
+    cacheResults(key, related);
     return related;
   }
 
-  // Filter-only mode: no text query, but filters present (frontmatter, tag, scope)
-  // Return all matching notes sorted by title
-  const hasFrontmatterFilter = hasFilterValue(options.frontmatter);
-  const hasTagFilter = hasFilterValue(options.tag);
-  const hasScopeFilter = hasFilterValue(options.scope);
+  if (
+    !input &&
+    !isPathLookup &&
+    [options.frontmatter, options.tag, options.scope].some(hasFilterValue)
+  ) {
+    const predicate = buildFilterPredicate(options, 'filter-only');
+    // Keep literal commas distinct from separators between multiple filter values.
+    const key = JSON.stringify([
+      'catalog',
+      getDbVersion(),
+      getIndexVersion(),
+      limit,
+      predicate.sql,
+      predicate.params,
+    ]);
+    const cached = cachedResults(key);
+    if (cached) return cached;
 
-  if (!input && !isPathLookup && (hasFrontmatterFilter || hasTagFilter || hasScopeFilter)) {
-    const fmKey = cacheKey('', options);
-    const cachedFm = searchCache.get(fmKey);
-    if (cachedFm) return cachedFm;
-
-    // Always fetch a large batch so filters can see the full vault, then slice to limit.
-    const FETCH_ALL = 10000;
-    let fmResults: RawResult[];
-
-    if (hasFrontmatterFilter) {
-      const matches = getMatchingNotesByFrontmatter(options.frontmatter!, FETCH_ALL);
-      fmResults = matches.map((m) => ({
-        path: m.path,
-        title: m.title ?? '',
-        tags: m.tags ?? '[]',
-        aliases: m.aliases,
+    const rows = listNoteIdentities(predicate, limit);
+    const results = Array.from(rows, (row, i) => {
+      const result = toSearchResult({
+        path: row.path,
+        title: row.title ?? '',
+        tags: row.tags ?? '[]',
+        aliases: row.aliases,
         snippet: '',
-        score: 1.0,
-        scores: { hybrid: 1.0 },
-      }));
-    } else {
-      assertSearchStorageReady();
-      const rows = listNoteIdentities(FETCH_ALL);
-      fmResults = rows.map((m) => ({
-        path: m.path,
-        title: m.title ?? '',
-        tags: m.tags ?? '[]',
-        aliases: m.aliases,
-        snippet: '',
-        score: 1.0,
-        scores: { hybrid: 1.0 },
-      }));
-    }
-
-    // Apply scope filter
-    if (hasScopeFilter) {
-      fmResults = fmResults.filter((r) => matchesScopeFilter(r.path, options.scope!));
-    }
-
-    // Apply tag filter
-    if (hasTagFilter) {
-      fmResults = applyTagFilter(fmResults, options.tag!);
-    }
-
-    // Apply frontmatter filter
-    if (hasFrontmatterFilter) {
-      fmResults = applyFrontmatterFilter(fmResults, options.frontmatter!);
-    }
-
-    // Apply limit (0 = no limit)
-    if (limit > 0) {
-      fmResults = fmResults.slice(0, limit);
-    }
-
-    const finalResults = fmResults.map((r, i) => {
-      const sr = toSearchResult(r);
-      sr.rank = i + 1;
-      return sr;
+        score: 1,
+        scores: { hybrid: 1 },
+      });
+      result.rank = i + 1;
+      return result;
     });
-
-    searchCache.set(fmKey, finalResults);
-
-    return finalResults;
+    if (results.length <= MAX_CACHED_CATALOG_ROWS) cacheResults(key, results);
+    return results;
   }
 
   // For path lookups, include mtime in cache key so stale entries auto-invalidate
@@ -1269,7 +1170,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     const note = getNoteByPath(normalizeNotePath(resolvedPath));
     if (note) key += `\0${note.mtime}`;
   }
-  const cached = searchCache.get(key);
+  const cached = cachedResults(key);
   if (cached) {
     // A warm cache must still report an incompatible query provider. Rebuilds
     // invalidate by db_version; this also covers cached lexical-only fallback.
@@ -1285,10 +1186,6 @@ export async function search(input: string, options: SearchOptions = {}): Promis
 
   let results: RawResult[];
 
-  // limit === 0 means "no limit" — the semantics the filter-only branch above
-  // already implements and the CLI/MCP flags document. Retrieval still needs a
-  // finite pool, so it borrows the same ceiling the filter-only branch uses; the
-  // final slice below is what is actually skipped.
   const retrievalLimit = noLimit ? UNLIMITED_RESULTS : limit;
 
   // Built ONCE and threaded into every retrieval arm, so the filter narrows the pool
@@ -1351,17 +1248,34 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     let filteredResults = applyThreshold(results, threshold);
     if (!noLimit) filteredResults = filteredResults.slice(0, limit);
 
+    const missing: string[] = [];
+    for (const raw of filteredResults) {
+      loadMatch(raw);
+      for (const anchor of [raw.semanticAnchor, raw.bm25Anchor]) {
+        if (!anchor) continue;
+        anchor.matchText = detached(anchor.matchText);
+        if (anchor.headingPath) anchor.headingPath = detached(anchor.headingPath);
+      }
+      const needsOpening =
+        raw.snippet.length < snippetLength &&
+        (!raw.hit || raw.hit.offset + raw.hit.end - raw.hit.start <= snippetLength);
+      const large = takeLargeDocument(raw.path);
+      if (large !== undefined) {
+        // Preserve the usual opening fallback without a second file read.
+        // V8 can otherwise retain the whole source through a tiny substring.
+        if (needsOpening) {
+          const opening = openingSnippet(large, raw.title, snippetLength);
+          if (opening.length > raw.snippet.length) raw.snippet = opening;
+        }
+        delete raw.chunkText;
+        raw.snippet = detached(capSnippet(raw.snippet, snippetLength, raw.hit));
+      } else if (needsOpening) missing.push(raw.path);
+    }
     const paths = filteredResults.map((r) => r.path);
     const { links, backlinks } = getLinksForPaths(paths);
     const markdown = getMarkdownLinksForPaths(paths);
     const urls = getUrlsForPaths(paths);
-    const fallbackSnippets = getSnippetFallbacks(
-      paths.filter((path, index) => {
-        const raw = filteredResults[index];
-        return raw ? !raw.snippet || raw.snippet.length < snippetLength : false;
-      }),
-      snippetLength,
-    );
+    const fallbackSnippets = getSnippetFallbacks(missing, snippetLength);
 
     const final = filteredResults.map((r, i) => {
       const sr = toSearchResult(r);
@@ -1369,7 +1283,8 @@ export async function search(input: string, options: SearchOptions = {}): Promis
         const fallback = fallbackSnippets.get(sr.path) ?? '';
         if (fallback.length > sr.snippet.length) sr.snippet = fallback;
       }
-      if (sr.snippet.length > snippetLength) sr.snippet = sr.snippet.slice(0, snippetLength);
+      if (sr.snippet.length > snippetLength)
+        sr.snippet = capSnippet(sr.snippet, snippetLength, r.hit);
       return {
         ...sr,
         rank: i + 1,
@@ -1404,7 +1319,7 @@ export async function search(input: string, options: SearchOptions = {}): Promis
     }
   }
 
-  searchCache.set(key, final);
+  cacheResults(key, final);
   return final;
 }
 
@@ -1445,6 +1360,7 @@ async function applyRerank(
   if (results.length <= 1) return results;
   try {
     const candidates = results.slice(0, candidateLimit);
+    for (const candidate of candidates) loadMatch(candidate, true);
     fetchMissingChunkTexts(candidates); // sync — better-sqlite3 has no async API
     const rerankScores = await reranker.scoreAll(
       query,
@@ -1505,7 +1421,7 @@ async function searchByQuery(
 
   if (mode === 'fulltext') {
     return measureSearchStageSync('bm25', () =>
-      searchBm25(query, limit, snippetLength, buildAnchors, predicate),
+      searchBm25(query, limit, snippetLength, buildAnchors, predicate, true),
     );
   }
 
@@ -1553,7 +1469,7 @@ async function searchByQuery(
   const [bm25Results, fuzzyResults] = await Promise.all([
     Promise.resolve(
       measureSearchStageSync('bm25', () =>
-        searchBm25(query, candidateLimit, snippetLength, buildAnchors, predicate),
+        searchBm25(query, candidateLimit, snippetLength, buildAnchors, predicate, true),
       ),
     ),
     Promise.resolve(
@@ -1609,7 +1525,9 @@ async function getSimilaritySource(normalizedPath: string): Promise<{
   if (stored.embeddings.length > 0) return stored;
 
   const modelName = activeModelName();
-  const f32 = await embedQuery(`${note.title}\n\n${note.content}`);
+  const current = readNoteContent(normalizedPath);
+  if (!current) return null;
+  const f32 = await embedQuery(`${note.title}\n\n${current.content}`);
   if (!f32) return null;
   return { embeddings: [f32], modelName };
 }
@@ -1631,18 +1549,7 @@ async function searchSimilar(
   const source = await getSimilaritySource(normalizedPath);
   if (!source) return [];
 
-  // Run vector search per source chunk, deduplicate by path keeping the max score
-  const allResults = source.embeddings.flatMap((f32) =>
-    searchVector(f32, source.modelName, limit, predicate, normalizedPath),
-  );
-
-  const byPath = new Map<string, RawResult>();
-  for (const r of allResults) {
-    const existing = byPath.get(r.path);
-    if (!existing || r.score > existing.score) byPath.set(r.path, r);
-  }
-
-  return [...byPath.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+  return searchVector(source.embeddings, source.modelName, limit, predicate, normalizedPath);
 }
 
 function extractOriginalBody(raw: string, notePath: string): string {

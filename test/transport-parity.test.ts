@@ -7,6 +7,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, expect, it } from 'vitest';
 import type { SearchOptions, SearchResult } from '../src/search/searcher.js';
+import { digest } from '../src/storage/document-text.js';
 import { handleStdioLine } from '../src/transports/stdio-server.js';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -50,7 +51,7 @@ it('CLI JSON, MCP and line IPC preserve the same filtered Unicode result contrac
       frontmatter: { state: 'open' },
       content,
       mtime: 1,
-      hash: name,
+      hash: digest(content),
       chunks: [
         {
           text: content,

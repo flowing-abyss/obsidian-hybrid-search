@@ -1,0 +1,645 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeEach, it, vi } from 'vitest';
+import { parseContentIgnorePatterns, projectContent } from '../src/content/content-ignore.js';
+
+const vault = mkdtempSync(path.join(tmpdir(), 'ohs-documents-'));
+vi.stubEnv('OBSIDIAN_VAULT_PATH', vault);
+vi.stubEnv('OBSIDIAN_RESPECT_GITIGNORE', 'false');
+vi.stubEnv('OPENAI_BASE_URL', 'http://127.0.0.1:1/v1');
+vi.stubEnv('OPENAI_EMBEDDING_MODEL', 'page-fixture');
+const model = await import('../src/inference/embedder.js');
+vi.spyOn(model, 'getContextLength').mockResolvedValue(512);
+vi.spyOn(model, 'getDocumentTokenPolicy').mockResolvedValue({
+  limit: 512,
+  count: (text) => text.length,
+});
+const embed = vi
+  .spyOn(model, 'embedDetailed')
+  .mockImplementation((texts) =>
+    Promise.resolve(
+      texts.map(() => ({ ok: true as const, embedding: new Float32Array([1, 0, 0, 0]) })),
+    ),
+  );
+const storage = await import('./helpers/owned-storage.js');
+const { indexFile } = await import('../src/indexing/indexer.js');
+const { readNotes, search } = await import('../src/search/searcher.js');
+
+beforeEach(() => {
+  storage.wipeDatabaseFiles();
+  storage.openDb();
+  storage.initVecTable(4);
+  embed.mockClear();
+});
+afterAll(() => {
+  storage.closeDb();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  rmSync(vault, { recursive: true, force: true });
+});
+
+it('indexes a CRLF Markdown projection and reads the current unprojected body', async () => {
+  const name = 'café.md'.normalize('NFD');
+  const body =
+    '# Детали\r\nСведения о кольцах %%скрыто%% планеты видны здесь. Достаточно длинная фраза.';
+  const file = path.join(vault, name);
+  writeFileSync(file, '---\r\ntitle: Орбита\r\naliases: [Сатурн]\r\n---\r\n' + body);
+  const patterns = parseContentIgnorePatterns('/%%.*?%%/g');
+  await storage.withTestIndexRun(async (owner) => {
+    const run = {
+      ...owner,
+      contentFilter: {
+        signature: 'filtered',
+        project: (text: string) => Promise.resolve(projectContent(text, patterns)),
+        close: () => Promise.resolve(),
+      },
+    };
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+  });
+  assert.equal(embed.mock.calls.length, 1);
+  assert.deepEqual(embed.mock.calls[0]?.slice(0, 2), [
+    ['Орбита\n' + body.replace('%%скрыто%%', ' ')],
+    'document',
+  ]);
+  const [result] = await search('планеты', { mode: 'fulltext', anchors: true });
+  assert.ok(result);
+  assert.equal(result.path, name);
+  assert.deepEqual(result.aliases, ['Сатурн']);
+  assert.equal(result.previewAnchors?.[0]?.charEnd, body.length);
+  assert.match(result.snippet, /планеты/);
+  assert.ok(!JSON.stringify(result).includes('скрыто'));
+  assert.deepEqual(await search('скрыто', { mode: 'fulltext' }), []);
+  const [read] = readNotes([name]);
+  assert.ok(read?.found);
+  assert.equal(read.content, body);
+});
+
+it('uses the extractor’s segmentation and keeps page addresses through model retries', async () => {
+  const { prepareDocument } = await import('../src/indexing/document.js');
+  const pages = [
+    'both pages repeat.',
+    'both pages repeat. An unmistakable uniqueword on the last page.',
+  ];
+  const text = pages.join('\n');
+  const start = pages[0]!.length + 1;
+  embed.mockImplementationOnce((texts) =>
+    Promise.resolve(
+      texts.map((_, i) =>
+        i === 1
+          ? { ok: false as const, kind: 'input_too_long' as const, message: 'limit' }
+          : { ok: true as const, embedding: new Float32Array([1, 0, 0, 0]) },
+      ),
+    ),
+  );
+  await storage.withTestIndexRun(async (run) => {
+    const note = await prepareDocument(
+      run,
+      {
+        path: 'book',
+        version: 'edition-1',
+        mtime: 1,
+        extract: () => ({
+          title: 'Book',
+          text,
+          segments: [
+            { start: 0, end: start - 1, page: 1 },
+            { start, end: text.length, page: 2 },
+          ],
+        }),
+      },
+      512,
+    );
+    assert.ok(note.chunks.length > 2);
+    assert.equal(note.chunks[0]?.page, 1);
+    for (const chunk of note.chunks.slice(1)) {
+      assert.equal(chunk.page, 2);
+      assert.equal(chunk.charStart, undefined);
+      assert.ok(chunk.embedding);
+    }
+    assert.equal(
+      note.chunks
+        .slice(1)
+        .map((c) => c.text)
+        .join(''),
+      pages[1],
+    );
+  });
+});
+
+it('uses a bounded indexed preview, never current text or stale anchors after replacement', async () => {
+  const name = 'stale.md',
+    file = path.join(vault, name);
+  const original = 'oldneedle ' + 'Measured original words. '.repeat(60) + 'lastmarker';
+  writeFileSync(file, original);
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+  });
+  const options = { mode: 'fulltext' as const, anchors: true, snippetLength: 9999 };
+  const [hit] = await search('oldneedle', options);
+  assert.ok(hit?.previewAnchors?.length);
+  assert.match(hit.snippet, /lastmarker/);
+  writeFileSync(file, original.replace('oldneedle', 'newneedle'));
+  const [stale] = await search('oldneedle', options);
+  assert.equal(stale?.score, hit.score);
+  assert.equal(stale.snippet, original.slice(0, 300).trim());
+  assert.equal(stale.previewAnchors, undefined);
+  assert.ok(!JSON.stringify(stale).includes('newneedle'));
+  rmSync(file);
+  storage.closeDb();
+  storage.openDb();
+  assert.equal((await search('oldneedle', options))[0]?.snippet, stale.snippet);
+  mkdirSync(file);
+  assert.throws(() => readNotes([name]), /EISDIR/);
+  assert.equal((await search('oldneedle', options))[0]?.snippet, stale.snippet);
+  rmSync(file, { recursive: true });
+  writeFileSync(file, original);
+  assert.deepEqual((await search('oldneedle', options))[0], hit);
+});
+
+it('publishes, retrieves and replaces paged sources, keeping the last edition on extraction failure', async () => {
+  const { preparePublication, publishDocument } = await import('../src/indexing/indexer.js');
+  const { searchBm25 } = await import('../src/search/searcher.js');
+  const { withDocumentReads } = await import('../src/storage/document-text.js');
+  const first = 'same repeated phrase. ' + 'ordinary words. '.repeat(30);
+  const region = [10, 20, 90, 120] as const;
+  const extract = (word: string) => {
+    const second = 'same repeated phrase. ' + word + ' in the second paragraph.';
+    const text = first + '\n' + second;
+    return {
+      title: 'Book',
+      text,
+      segments: [
+        { start: 0, end: first.length, page: 1 },
+        { start: first.length + 1, end: text.length, page: 2, region },
+      ],
+    };
+  };
+  const editions = new Map([
+    ['one', extract('uniqueone')],
+    ['two', extract('uniquetwo')],
+  ]);
+  function find(word: string) {
+    return withDocumentReads(
+      () => searchBm25(word, 5, 80, true),
+      (id, version) => (id === 'book' ? (editions.get(version)?.text ?? null) : null),
+    );
+  }
+  const fail = () => {
+    throw new Error('Extractor unavailable');
+  };
+  await storage.withTestIndexRun(async (run) => {
+    const index = async (version: string, read = () => editions.get(version)!) => {
+      const prepared = await preparePublication(
+        run,
+        { path: 'book', version, mtime: 1, extract: read },
+        512,
+      );
+      publishDocument(run, prepared);
+    };
+    await index('one');
+    const [hit] = find('uniqueone');
+    assert.ok(hit && hit.score > 0);
+    assert.match(hit.snippet, /uniqueone/);
+    assert.deepEqual(hit.location, {
+      page: 2,
+      region,
+      fragment: 'same repeated phrase. uniqueone in the second paragraph.',
+    });
+    assert.equal(find('repeated')[0]?.location?.page, 1);
+    const [combined] = find('repeated uniqueone');
+    assert.match(combined!.snippet, /uniqueone/);
+    assert.deepEqual(combined?.location, hit.location);
+    await assert.rejects(index('two', fail), /Extractor unavailable/);
+    assert.deepEqual(find('uniqueone'), [hit]);
+    assert.deepEqual(find('uniquetwo'), []);
+    assert.equal(storage.getNoteByPath('book')?.hash, 'one');
+    await index('two', () => {
+      try {
+        return fail();
+      } catch {
+        return editions.get('two')!;
+      }
+    });
+    assert.deepEqual(find('uniqueone'), []);
+    assert.equal(storage.getNoteByPath('book')?.hash, 'two');
+    const prepared = await preparePublication(
+      run,
+      { path: 'book', version: 'one', mtime: 1, extract: () => editions.get('one')! },
+      512,
+    );
+    assert.throws(
+      () => publishDocument({ ...run, signal: AbortSignal.abort() }, prepared),
+      /abort/i,
+    );
+  });
+  storage.closeDb();
+  storage.openDb();
+  assert.equal(find('uniquetwo')[0]?.location?.page, 2);
+  assert.deepEqual(find('uniqueone'), []);
+});
+
+it.each([{ queries: undefined }, { queries: ['fusionneedle', 'text'] }])(
+  'opens only final hybrid hits after fusion without reranking (%j)',
+  async ({ queries }) => {
+    const fs = (await import('node:fs')).default;
+    await storage.withTestIndexRun(async (run) => {
+      for (let i = 0; i < 24; i++) {
+        const file = path.join(vault, `candidate-${i}.md`);
+        writeFileSync(file, 'fusionneedle and text for ' + i);
+        assert.equal(await indexFile(run, file, 512), 'indexed');
+      }
+    });
+    const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+    const reads = vi.spyOn(fs, 'readFileSync');
+    try {
+      const results = await search('fusionneedle', { limit: 2, anchors: true, queries });
+      assert.equal(results.length, 2);
+      assert.ok(
+        results.every((row) => row.snippet.includes('fusionneedle') && row.previewAnchors?.length),
+      );
+      assert.deepEqual(
+        reads.mock.calls
+          .map(([file]) => path.basename(String(file)))
+          .filter((name) => name.endsWith('.md'))
+          .sort((a, b) => a.localeCompare(b)),
+        results.map((row) => row.path).sort((a, b) => a.localeCompare(b)),
+      );
+    } finally {
+      reads.mockRestore();
+      query.mockRestore();
+    }
+  },
+);
+
+it('isolates repeated FTS terms by row, including after resetting the scratch index', async () => {
+  const { renderMatch } = await import('../src/storage/snippets.js');
+  const { digest } = await import('../src/storage/document-text.js');
+  for (let i = 0; i < 140; i++) {
+    const text = 'word '.repeat(i + 1) + 'distinct' + i + ' samephrase.';
+    const result = renderMatch(
+      { title: '', aliases: null },
+      digest(text),
+      text,
+      'samephrase',
+      '[',
+      ']',
+      6,
+      true,
+    );
+    assert.equal(result.offset, text.indexOf('samephrase'));
+    assert.ok(result.snippet.endsWith('distinct' + i + ' [samephrase].'), result.snippet);
+  }
+});
+
+it('separates cached hits after reopening another vault at the same database version', async () => {
+  const alternate = mkdtempSync(path.join(tmpdir(), 'ohs-second-root-'));
+  const versions: number[] = [];
+  try {
+    for (const [root, name] of [
+      [vault, 'first.md'],
+      [alternate, 'other.md'],
+    ] as const) {
+      storage.closeDb();
+      vi.stubEnv('OBSIDIAN_VAULT_PATH', root);
+      storage.openDb();
+      storage.initVecTable(4);
+      storage.upsertSearchNote({
+        path: name,
+        title: 'Shared',
+        tags: ['control'],
+        mtime: 1,
+        hash: name,
+        content: name.repeat(100) + ' cacheprobe',
+        chunks: [],
+      });
+      versions.push(storage.getDbVersion());
+      assert.equal((await search('Shared', { mode: 'title' }))[0]?.path, name);
+      assert.equal((await search('', { tag: 'control' }))[0]?.path, name);
+      assert.equal(
+        (await search('cacheprobe', { mode: 'fulltext', snippetLength: 0 }))[0]?.path,
+        name,
+      );
+    }
+    assert.equal(versions[0], versions[1]);
+  } finally {
+    storage.closeDb();
+    vi.stubEnv('OBSIDIAN_VAULT_PATH', vault);
+    rmSync(alternate, { recursive: true, force: true });
+  }
+});
+
+it('anchors the highlighted occurrence even when the start of the window repeats under a different heading', async () => {
+  const prefix = 'identical text before the matching line '.repeat(12);
+  const a = '# First\r\n' + prefix + 'repeated line\r\n';
+  const b = '# Second\r\n' + prefix + 'repeated uniquehit near the very end\r\n';
+  const text = a + b;
+  storage.upsertSearchNote({
+    path: 'repeats.md',
+    title: 'Headings',
+    tags: [],
+    mtime: 1,
+    hash: 'seed',
+    content: text,
+    chunks: [
+      {
+        embedding: null,
+        text: a,
+        start: 0,
+        end: a.length,
+        charStart: 0,
+        charEnd: a.length,
+        headingPath: '# First',
+      },
+      {
+        embedding: null,
+        text: b,
+        start: a.length,
+        end: text.length,
+        charStart: a.length,
+        charEnd: text.length,
+        headingPath: '# Second',
+      },
+    ],
+  });
+  for (const snippetLength of [300, 400, 0]) {
+    const [hit] = await search('repeated uniquehit', {
+      mode: 'fulltext',
+      anchors: true,
+      snippetLength,
+    });
+    if (snippetLength) assert.ok(hit?.snippet.includes('uniquehit'));
+    assert.equal(hit?.previewAnchors?.[0]?.headingPath, '# Second');
+    assert.equal(hit?.previewAnchors?.[0]?.charStart, a.length);
+    assert.equal(hit?.previewAnchors?.[0]?.charEnd, text.length);
+  }
+});
+
+it('renders successive long-document hits without reinserting the body or re-reading unchanged files', async () => {
+  const fs = (await import('node:fs')).default;
+  const { getDb } = storage;
+  const text =
+    'alpha words. '.repeat(22500) +
+    '\r\nlastmarker and finalmarker in one paragraph ' +
+    'after '.repeat(80);
+  storage.upsertSearchNote({
+    path: 'long.md',
+    title: 'Long',
+    tags: [],
+    mtime: 1,
+    hash: 'seed',
+    content: text,
+    chunks: [
+      { embedding: null, text, start: 0, end: text.length, charStart: 0, charEnd: text.length },
+    ],
+  });
+  const proto = Object.getPrototypeOf(getDb().prepare('SELECT 1')) as {
+    run: (...args: unknown[]) => unknown;
+  };
+  const original = proto.run;
+  const bytes: number[] = [];
+  const writes = vi.spyOn(proto, 'run').mockImplementation(function (
+    this: { source: string },
+    ...args: unknown[]
+  ) {
+    if (/INSERT INTO fragment\s*\(/i.test(this.source)) bytes.push(String(args.at(-1)).length);
+    return original.apply(this, args);
+  });
+  const reads = vi.spyOn(fs, 'readFileSync');
+  try {
+    const opts = { mode: 'fulltext' as const, anchors: true, snippetLength: 300 };
+    for (const word of ['lastmarker', 'finalmarker']) {
+      const [hit] = await search(word, opts);
+      assert.ok(hit?.previewAnchors?.[0]?.matchText.includes(word));
+      assert.ok(hit?.snippet.includes(word));
+    }
+    assert.equal(bytes.length, 0);
+    assert.equal(reads.mock.calls.filter(([file]) => String(file).endsWith('long.md')).length, 1);
+    const [fallback] = await search('lastmarker finalmarker', opts);
+    assert.ok(fallback?.snippet.includes('finalmarker'));
+    assert.equal(bytes[0], text.length);
+  } finally {
+    writes.mockRestore();
+    reads.mockRestore();
+  }
+});
+
+it.each(['клуб x x клуб x x x x x x', 'ay x x клуб x x x x x x'])(
+  'disambiguates repeated windows by token boundaries (%s)',
+  async (window) => {
+    const first = '# 1\n' + 'x '.repeat(20) + 'z' + window + ' for all\n';
+    const second = '# 2\n' + 'x '.repeat(12) + 'end. ' + window + ' other more words';
+    const content = first + second;
+    storage.upsertSearchNote({
+      path: 'tokens.md',
+      title: 'Tokens',
+      hash: '',
+      mtime: 1,
+      tags: [],
+      content,
+      chunks: [
+        { text: first, embedding: null, headingPath: '# 1', charStart: 0, charEnd: first.length },
+        {
+          text: second,
+          embedding: null,
+          headingPath: '# 2',
+          charStart: first.length,
+          charEnd: content.length,
+        },
+      ],
+    });
+    const options = { mode: 'fulltext' as const, anchors: true, snippetLength: 40 };
+    const [hit] = await search('клуб', options);
+    assert.equal(hit?.previewAnchors?.[0]?.headingPath, '# 2');
+    assert.equal(hit?.previewAnchors?.[0]?.charStart, first.length);
+  },
+);
+
+it('preserves Unicode limits for title-only and alias-only matches', async () => {
+  const options = { mode: 'fulltext' as const, anchors: true };
+  const titleOnly = 'a '.repeat(23) + '🌷 title';
+  storage.upsertSearchNote({
+    path: 'flower.md',
+    title: 'Tulip',
+    aliases: ['Bright'],
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content: titleOnly,
+    chunks: [{ text: titleOnly, embedding: null }],
+  });
+  for (const word of ['Tulip', 'Bright']) {
+    const [preview] = await search(word, { ...options, snippetLength: 47 });
+    assert.ok(preview?.snippet);
+    assert.equal(preview.snippet, Buffer.from(preview.snippet).toString());
+  }
+});
+
+it('keeps the last semantic preview at score zero and the first model input across reformulations', async () => {
+  const a = '# First\nNorthneedle. ' + 'a text about birds for the introduction '.repeat(5) + '\n';
+  const b = '# Second\nResult for the last semantic phrase. ' + 'more text. '.repeat(15) + '\n';
+  for (const name of ['bird', 'finch'])
+    storage.upsertSearchNote({
+      path: name + '.md',
+      title: name,
+      hash: '',
+      mtime: 1,
+      tags: [],
+      content: a + b,
+      chunks: [
+        {
+          text: a,
+          embedding: new Float32Array([1, 0, 0, 0]),
+          headingPath: '# First',
+          charStart: 0,
+          charEnd: a.length,
+        },
+        {
+          text: b,
+          embedding: new Float32Array([0.5, Math.sqrt(0.75), 0, 0]),
+          headingPath: '# Second',
+          charStart: a.length,
+          charEnd: a.length + b.length,
+        },
+      ],
+    });
+  const query = vi
+    .spyOn(model, 'embed')
+    .mockResolvedValueOnce([new Float32Array([1, 0, 0, 0])])
+    .mockResolvedValueOnce([new Float32Array([-1, 0, 0, 0])]);
+  const { reranker } = await import('../src/inference/reranker.js');
+  const score = vi.spyOn(reranker, 'scoreAll').mockResolvedValue([1, 0]);
+  try {
+    const [hit] = await search('Northneedle', {
+      mode: 'hybrid',
+      queries: ['Northneedle', 'Southneedle'],
+      rerank: true,
+      anchors: true,
+      snippetLength: 55,
+    });
+    assert.equal(hit?.scores.semantic, 0);
+    assert.deepEqual(
+      hit.previewAnchors?.map((x) => x.headingPath),
+      ['# Second', '# First'],
+    );
+    assert.ok(hit.snippet.includes('last semantic phrase'));
+    assert.equal(score.mock.calls[0]?.[1][0]?.chunkText, a);
+  } finally {
+    query.mockRestore();
+    score.mockRestore();
+  }
+});
+
+it('uses the first visible chunk after blank lines for an alias hit', async () => {
+  const opening = 'Embedded files display their content inline in a note.';
+  storage.upsertSearchNote({
+    path: 'embed.md',
+    title: 'Embed',
+    aliases: ['Transclusion'],
+    hash: '',
+    mtime: 1,
+    tags: [],
+    content: '\r\n' + opening,
+    chunks: [{ text: opening, embedding: null, charStart: 2, charEnd: 2 + opening.length }],
+  });
+  const [hit] = await search('transclusion', { mode: 'fulltext', anchors: true });
+  const anchor = hit?.previewAnchors?.[0];
+  assert.equal(anchor?.charStart, 2);
+  assert.equal(anchor?.charEnd, 2 + opening.length);
+});
+
+it.each([false, true])(
+  'locates the complete heading when no vector chunk spans the marked term (filtered=%s)',
+  async (filtered) => {
+    const first =
+      '# Files\r\n' + 'Examples for the embedding feature. '.repeat(5) + '\r\n~~~\r\n# Fake\r\n~~~';
+    const gap = filtered ? '%%private%%\r\n' : '';
+    const heading = '## Embed search results';
+    const raw = first + '\r\n\r\n' + gap + heading + '\r\n![[Search]]';
+    const name = 'short.md';
+    writeFileSync(path.join(vault, name), raw);
+    const text = raw.replace('%%private%%', ' ');
+    const start = raw.indexOf('%%private%%');
+    storage.upsertNote({
+      path: name,
+      title: 'Files',
+      tags: [],
+      mtime: 1,
+      content: text,
+      hash: (await import('../src/storage/document-text.js')).digest(raw),
+      parts: filtered ? [[0, start], ' ', [start + '%%private%%'.length, raw.length]] : undefined,
+      chunks: [
+        {
+          text: first,
+          embedding: null,
+          headingPath: '# Files',
+          charStart: 0,
+          charEnd: first.length,
+        },
+      ],
+    });
+    const [hit] = await search('search', { mode: 'fulltext', anchors: true });
+    const anchor = hit?.previewAnchors?.[0];
+    assert.equal(anchor?.headingPath, '# Files > ' + heading);
+    assert.equal(anchor?.charStart, raw.indexOf(heading));
+    assert.equal(anchor?.charEnd, raw.indexOf(heading) + heading.length);
+    assert.ok(!JSON.stringify(hit).includes('private'));
+  },
+);
+
+it('releases large source projections after rendering without rereading them for short previews', async () => {
+  const { AsyncLocalStorage } = await import('node:async_hooks');
+  const fs = (await import('node:fs')).default;
+  const opening = 'First line of the long book. ' + 'x'.repeat(500);
+  const last = 'targetword in a short last section.';
+  const text = opening + '\n' + ' '.repeat(1024 * 1024) + '\n' + last;
+  const paths = ['long1.md', 'long2.md'];
+  for (const name of paths) {
+    storage.upsertSearchNote({
+      path: name,
+      title: name,
+      hash: '',
+      mtime: 1,
+      tags: [],
+      content: text,
+      chunks: [
+        {
+          text: last,
+          embedding: new Float32Array([1, 0, 0, 0]),
+          charStart: text.length - last.length,
+          charEnd: text.length,
+        },
+      ],
+    });
+  }
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  const reads = vi.spyOn(fs, 'readFileSync');
+  const scopes = vi.spyOn(AsyncLocalStorage.prototype, 'run');
+  try {
+    const rows = await search('targetword', {
+      mode: 'semantic',
+      limit: 2,
+      snippetLength: 400,
+      anchors: true,
+    });
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(row.snippet, opening.slice(0, 400));
+      assert.equal(row.previewAnchors?.[0]?.charStart, text.length - last.length);
+    }
+    assert.equal(reads.mock.calls.filter(([file]) => String(file).endsWith('.md')).length, 2);
+    const requests = scopes.mock.calls.map(
+      ([store]) =>
+        store as { cache?: Map<string, unknown>; dependencies?: Map<string, string> } | undefined,
+    );
+    const request = requests.find((s) => s?.dependencies?.has('long1.md'));
+    assert.equal(request?.dependencies?.size, 2);
+    assert.equal(request?.cache?.size, 0);
+  } finally {
+    scopes.mockRestore();
+    reads.mockRestore();
+    query.mockRestore();
+  }
+});

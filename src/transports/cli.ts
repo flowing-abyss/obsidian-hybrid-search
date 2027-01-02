@@ -24,6 +24,7 @@ import {
   getStoredEmbeddingDim,
   getStoredModel,
 } from '../storage/db.js';
+import { statNoteSource } from '../vault/note-source.js';
 import { discoverConfig } from '../vault/vault-config.js';
 import {
   formatSnippetForTable,
@@ -218,8 +219,8 @@ interface ServeOpts {
 }
 
 const cliIndexer = createIndexService();
-async function init(): Promise<void> {
-  await openIndexDatabase();
+async function init(rebuild = false): Promise<void> {
+  await openIndexDatabase({ rebuild });
   applyDbConfigDefaults();
   const modelName = currentModelName();
   const stored = getStoredModel();
@@ -621,7 +622,7 @@ program
         await reindexFailedNotes();
         return;
       }
-      await init();
+      await init(opts.force === true && filePath === undefined);
       const result = await cliIndexer.reindex({ path: filePath, force: opts.force });
       if (filePath) console.log(JSON.stringify(result, null, 2));
       if (result.errors.length > 0) process.exitCode = 1;
@@ -681,6 +682,7 @@ function readRaw(paths: string[]): void {
       process.exitCode = 1;
       continue;
     }
+    statNoteSource(config.vaultPath, fullPath);
     const raw = readFileSync(fullPath, 'utf-8');
     process.stdout.write(raw);
     if (!raw.endsWith('\n')) process.stdout.write('\n');

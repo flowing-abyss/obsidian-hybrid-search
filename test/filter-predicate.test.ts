@@ -221,3 +221,11 @@ describe('buildFilterPredicate — documented divergence from matchesScopeFilter
     );
   });
 });
+
+it('probes frontmatter by note instead of rescanning a frequent value for every note', () => {
+  const predicate = buildFilterPredicate({ frontmatter: 'status:active' });
+  const plan = getDb()
+    .prepare('EXPLAIN QUERY PLAN SELECT n.id FROM notes n WHERE ' + predicate.sql)
+    .all(...predicate.params) as { detail: string }[];
+  assert.match(plan.map((row) => row.detail).join('\n'), /note_id=\?/);
+});

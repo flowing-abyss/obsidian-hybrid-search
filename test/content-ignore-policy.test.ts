@@ -33,6 +33,7 @@ const db = await import('./helpers/owned-storage.js');
 const embedder = await import('../src/inference/embedder.js');
 const filters = await import('../src/indexing/content-filter.js');
 const { getReusableEmbeddings } = await import('../src/storage/index-queries.js');
+const { digest } = await import('../src/storage/document-text.js');
 const { config } = await import('../src/runtime/config.js');
 const { createIndexService } = await import('../src/indexing/index-service.js');
 const { readNotes } = await import('../src/search/searcher.js');
@@ -40,6 +41,7 @@ const services: ReturnType<typeof createIndexService>[] = [];
 let embeddings: MockInstance<typeof embedder.embedDetailed>;
 const rule = '/%%[\\s\\S]*?%%/g';
 const source = 'Public planetary rings.\n%%hiddenneedle%%\nVisible ending.';
+const visible = 'Public planetary rings.\n \nVisible ending.';
 function service(patterns = '') {
   vi.stubEnv('OBSIDIAN_CONTENT_IGNORE_PATTERNS', patterns);
   const current = createIndexService();
@@ -49,8 +51,8 @@ function service(patterns = '') {
 function write(name: string, content = source) {
   writeFileSync(path.join(vault, name), content);
 }
-function body(name = 'note.md') {
-  return db.getNoteByPath(name)?.content;
+function assertProjection(expected: string, name = 'note.md') {
+  assert.equal(db.getNoteByPath(name)?.content_hash, digest(expected), name);
 }
 function signature(): string | undefined {
   return db
@@ -134,7 +136,7 @@ it('automatically enables, changes and disables rules without touching source ha
   const mtime = statSync(path.join(vault, 'note.md')).mtimeMs;
   const filtered = service(rule);
   filtered.start();
-  await vi.waitFor(() => assert.ok(!body()?.includes('hiddenneedle')), { timeout: 3000 });
+  await vi.waitFor(() => assertProjection(visible), { timeout: 3000 });
   const firstPolicy = signature();
   assert.ok(firstPolicy && firstPolicy !== 'none');
   const read = readNotes(['note.md'])[0];
@@ -144,10 +146,10 @@ it('automatically enables, changes and disables rules without touching source ha
   assert.equal(statSync(path.join(vault, 'note.md')).mtimeMs, mtime);
   await filtered.close();
   await service(`${rule},/Visible/g`).reindex();
-  assert.ok(!body()?.includes('Visible'));
+  assertProjection('Public planetary rings.\n \n  ending.');
   assert.notEqual(signature(), firstPolicy);
   await service().reindex();
-  assert.equal(body(), source);
+  assertProjection(source);
   assert.equal(signature(), 'none');
 });
 
@@ -184,12 +186,13 @@ it.each(['legacy', 'preparation', 'missing-vector', 'source'] as const)(
     if (reason === 'source') write('note.md', 'Visible planetary rings.%% removed addition %%');
     await service(rule).reindex();
     assert.ok(embeddings.mock.calls.length > before);
-    assert.equal(body(), 'Visible planetary rings.');
+    assertProjection('Visible planetary rings.');
   },
 );
 
-it('rejects dimension and heading mismatches in the storage reuse proof', async () => {
-  write('note.md', 'Visible planetary rings.');
+it('rejects dimension, text and heading mismatches in the storage reuse proof', async () => {
+  const content = 'Visible planetary rings.';
+  write('note.md', content);
   await service().reindex();
   const note = db.getNoteByPath('note.md')!;
   const embeddingContext = db
@@ -197,15 +200,20 @@ it('rejects dimension and heading mismatches in the storage reuse proof', async 
     .prepare('SELECT embedding_context FROM notes')
     .pluck()
     .get() as string;
-  const chunks = db
+  const ranges = db
     .getDb()
-    .prepare('SELECT text,heading_path AS headingPath FROM chunks ORDER BY chunk_index')
-    .all() as Array<{ text: string; headingPath: string | null }>;
+    .prepare('SELECT start, end, heading_path AS headingPath FROM chunks ORDER BY chunk_index')
+    .all() as Array<{ start: number; end: number; headingPath: string | null }>;
+  const chunks = ranges.map(({ start, end, headingPath }) => ({
+    text: content.slice(start, end),
+    headingPath,
+  }));
+  assert.deepEqual(chunks, [{ text: content, headingPath: null }]);
   const request = {
     path: note.path,
     hash: note.hash,
     title: note.title,
-    content: note.content,
+    content,
     modelName: 'model-A',
     dimension: 4,
     embeddingContext,
@@ -213,6 +221,11 @@ it('rejects dimension and heading mismatches in the storage reuse proof', async 
   };
   assert.equal(getReusableEmbeddings(request)?.length, chunks.length);
   assert.equal(getReusableEmbeddings({ ...request, dimension: 3 }), null);
+  assert.equal(getReusableEmbeddings({ ...request, content: content + ' changed' }), null);
+  assert.equal(
+    getReusableEmbeddings({ ...request, chunks: [{ text: 'changed', headingPath: null }] }),
+    null,
+  );
   assert.equal(
     getReusableEmbeddings({
       ...request,
@@ -271,8 +284,8 @@ it('keeps the old snapshot when a late document fails and allows an explicit ret
     ),
   );
   await filtered.reindex();
-  assert.ok(!body('a.md')?.includes('hiddenneedle'));
-  assert.ok(!body('b.md')?.includes('hiddenneedle'));
+  assertProjection(visible, 'a.md');
+  assertProjection(visible.replace('rings', 'satellites'), 'b.md');
   assert.equal(db.getStats().failedIndexing, 0);
 });
 
@@ -345,15 +358,15 @@ it('retries untouched queued siblings after a bad regex job without suppressing 
   write('a-bad.md', `${'a'.repeat(32000)}!`);
   write('b-good.md', 'Queued valid sibling remains searchable.');
   await assert.rejects(current.reindex(), /Full-vault reindex failed/);
-  assert.equal(body('a-bad.md'), 'Original public body.');
-  assert.equal(body('b-good.md'), 'Queued valid sibling remains searchable.');
+  assertProjection('Original public body.', 'a-bad.md');
+  assertProjection('Queued valid sibling remains searchable.', 'b-good.md');
   assert.deepEqual(
     db.getIndexFailures().map((failure) => failure.path),
     ['a-bad.md'],
   );
   write('a-bad.md', 'Edited healthy public body.');
   await current.reindex();
-  assert.equal(body('a-bad.md'), 'Edited healthy public body.');
+  assertProjection('Edited healthy public body.', 'a-bad.md');
   assert.equal(db.getStats().failedIndexing, 0);
 });
 
@@ -370,7 +383,7 @@ it('does not create a replacement across foreground runs while a real worker can
     kill.mockRestore();
     write('note.md', 'Changed visible source body.');
     await current.reindex();
-    assert.equal(body(), 'Changed visible source body.');
+    assertProjection('Changed visible source body.');
     assert.equal(created.mock.calls.length, count + 1);
   } finally {
     kill.mockRestore();
@@ -394,7 +407,7 @@ it('continues a sequential explicit file list after one worker job fails', async
     result.errors.map(({ path }) => path),
     ['bad.md'],
   );
-  assert.equal(body('good.md'), 'Healthy sibling updated.');
+  assertProjection('Healthy sibling updated.', 'good.md');
   assert.deepEqual(
     db.getIndexFailures().map(({ path }) => path),
     ['bad.md'],
@@ -432,7 +445,7 @@ it('releases a watcher owner after failed OS spawn and allows a healthy follower
   factory.mockRestore();
   const healthy = service('/secret/g');
   healthy.start();
-  await vi.waitFor(() => assert.equal(body('new.md'), 'New public body.'), { timeout: 3000 });
+  await vi.waitFor(() => assertProjection('New public body.', 'new.md'), { timeout: 3000 });
   assert.equal(db.getStats().failedIndexing, 0);
 });
 
@@ -461,7 +474,7 @@ it('releases an owner when idle-worker IPC fails before exit notification and a 
   try {
     write('first.md', 'First healthy public source.');
     originalWatcher.emit('change', path.join(vault, 'first.md'));
-    await vi.waitFor(() => assert.equal(body('first.md'), 'First healthy public source.'), {
+    await vi.waitFor(() => assertProjection('First healthy public source.', 'first.md'), {
       timeout: 3000,
     });
     const pid = (JSON.parse(readFileSync(pidFile, 'utf8').trim()) as { pid: number }).pid;
@@ -496,7 +509,7 @@ it('releases an owner when idle-worker IPC fails before exit notification and a 
     factory.mockRestore();
     const healthy = service('/secret/g');
     healthy.start();
-    await vi.waitFor(() => assert.equal(body('second.md'), 'Second healthy public source.'), {
+    await vi.waitFor(() => assertProjection('Second healthy public source.', 'second.md'), {
       timeout: 3000,
     });
     assert.equal(db.getStats().failedIndexing, 0);
@@ -529,7 +542,7 @@ it.each(['vault', 'path', 'force', 'files'] as const)(
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(embeddings.mock.calls.length, calls);
     assert.equal(watchers.length, 0);
-    assert.equal(body(), source);
+    assertProjection(source);
     embeddings.mockImplementation((texts) =>
       Promise.resolve(
         texts.map(() => ({
@@ -543,13 +556,13 @@ it.each(['vault', 'path', 'force', 'files'] as const)(
       await filtered.reindex(
         mode === 'path' ? { path: 'note.md' } : mode === 'force' ? { force: true } : {},
       );
-    assert.ok(!body()?.includes('hiddenneedle'));
+    assertProjection(visible);
     await vi.waitFor(() => assert.equal(watchers.length, 1), { timeout: 3000 });
     assert.equal(db.getStats().failedIndexing, 0);
     write('later.md', 'Later public source %%hiddenneedle%% remains searchable.');
     watchers[0]!.emit('change', path.join(vault, 'later.md'));
     await vi.waitFor(
-      () => assert.equal(body('later.md'), 'Later public source   remains searchable.'),
+      () => assertProjection('Later public source   remains searchable.', 'later.md'),
       { timeout: 3000 },
     );
   },

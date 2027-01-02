@@ -1,12 +1,20 @@
 import type { FilterPredicate } from '../contracts/filter-predicate.js';
 import { assertEmbeddingModelCompatible, getDb } from './db.js';
+import { documentText, fragmentText, projectedLine, type FragmentRow } from './document-text.js';
+import { prepareRead } from './read-statement.js';
+import { renderMatch } from './snippets.js';
 
+export interface PageMatch {
+  page: number;
+  region?: readonly [number, number, number, number];
+  fragment: string;
+}
 type FtsRow = {
+  paged: number;
   path: string;
   title: string;
   tags: string;
   aliases: string | null;
-  snippet: string;
   rank: number;
 };
 
@@ -14,12 +22,7 @@ type FtsRow = {
  * The `AND <predicate>` fragment and the params to splice, or empty strings/arrays when
  * no filter is active.
  *
- * An inactive filter MUST contribute a byte-identical SQL string. Not for statement
- * reuse — better-sqlite3 has no SQL-text statement cache, every db.prepare() compiles
- * afresh — but because identical text is what keeps the unfiltered path's query plan and
- * its output stable, which is the property the frozen output capture pins. An
- * unconditional `AND 1` would hand SQLite a different statement to plan on every
- * unfiltered query in the codebase for no gain.
+ * Omit inactive filters to preserve the unfiltered query plan.
  */
 function filterFragment(predicate: FilterPredicate | undefined): {
   clause: string;
@@ -35,27 +38,57 @@ export function prepareBm25Rows(
   markStart: string,
   markEnd: string,
   predicate?: FilterPredicate,
-): (ftsQuery: string) => FtsRow[] {
+) {
   const db = getDb();
   const numTokens = Math.max(10, Math.ceil(snippetLength / 4));
   const filter = filterFragment(predicate);
-  // Widened from the former fixed 5-tuple: the filter params are spliced in before
-  // `limit`, so the bind list is variable-length.
-  const stmt = db.prepare<Array<string | number>, FtsRow>(
+  const stmt = prepareRead<FtsRow>(
+    db,
     `
-      SELECT n.path, n.title, n.tags, n.aliases,
-             snippet(notes_fts_bm25, 2, ?, ?, '...', ?) AS snippet,
-             bm25(notes_fts_bm25, 10.0, 5.0, 1.0) AS rank
-      FROM notes_fts_bm25
-      JOIN notes n ON n.id = notes_fts_bm25.rowid
-      WHERE notes_fts_bm25 MATCH ?${filter.clause}
-      ORDER BY rank
-      LIMIT ?
-    `,
+    SELECT n.path,n.title,n.tags,n.aliases,EXISTS(SELECT 1 FROM chunks c WHERE c.note_id=n.id AND c.page IS NOT NULL) AS paged,bm25(notes_fts_bm25,10.0,5.0,1.0) AS rank
+    FROM notes_fts_bm25 JOIN notes n ON n.id=notes_fts_bm25.rowid
+    WHERE notes_fts_bm25 MATCH ?${filter.clause}
+    ORDER BY rank LIMIT ?
+  `,
   );
+  return (ftsQuery: string) =>
+    stmt.all(ftsQuery, ...filter.params, limit).map((row) => ({
+      ...row,
+      render: () => {
+        const { text, hash } = documentText(db, row.path);
+        if (text === null) return { snippet: '', offset: -1, location: undefined };
+        const { snippet, offset } = renderMatch(
+          row,
+          hash,
+          text,
+          ftsQuery,
+          markStart,
+          markEnd,
+          numTokens,
+          row.paged === 1,
+        );
+        return {
+          snippet,
+          offset,
+          location: !row.paged || offset < 0 ? undefined : locatePage(row.path, text, offset),
+        };
+      },
+    }));
+}
 
-  return (ftsQuery) => {
-    return stmt.all(markStart, markEnd, numTokens, ftsQuery, ...filter.params, limit);
+function locatePage(path: string, text: string, offset: number): PageMatch | undefined {
+  const row = getDb()
+    .prepare(
+      `SELECT c.page,c.region,c.start,c.end FROM chunks c JOIN notes n ON n.id=c.note_id
+ WHERE n.path=? AND c.start<=? AND c.end>? AND c.page IS NOT NULL ORDER BY c.chunk_index LIMIT 1`,
+    )
+    .get(path, offset, offset) as
+    { page: number; region: string | null; start: number; end: number } | undefined;
+  if (!row) return;
+  return {
+    page: row.page,
+    region: row.region ? (JSON.parse(row.region) as PageMatch['region']) : undefined,
+    fragment: text.slice(row.start, row.end),
   };
 }
 
@@ -112,84 +145,70 @@ export function createFuzzyTitleReader(
   };
 }
 
-export function findSnippetHeading(notePath: string, key: string) {
+export function readNoteContent(notePath: string) {
+  const { text } = documentText(getDb(), notePath);
+  return text === null ? undefined : { content: text };
+}
+
+interface ChunkRow extends FragmentRow {
+  char_start: number | null;
+  char_end: number | null;
+}
+// The selected token can fall anywhere in a window spanning several chunks.
+// Use its projection offset, then return the chunk's original source ranges.
+export function readSnippetChunk(path: string, offset: number) {
   const db = getDb();
-  return db
-    .prepare(
-      `SELECT c.heading_path FROM chunks c
-         JOIN notes n ON n.id = c.note_id
-         WHERE n.path = ? AND instr(c.text, ?) > 0
-           AND c.heading_path IS NOT NULL
-         ORDER BY c.chunk_index LIMIT 1`,
-    )
-    .get(notePath, key) as { heading_path: string } | undefined;
+  const row = prepareRead<ChunkRow>(
+    db,
+    `SELECT n.path,c.heading_path,c.heading_ranges,c.start,c.end,c.char_start,c.char_end
+ FROM notes n JOIN chunks c ON c.note_id=n.id WHERE n.path=? AND c.start<=? AND c.end>?
+ ORDER BY c.chunk_index LIMIT 1`,
+  ).get(path, offset, offset);
+  if (!row) return projectedLine(documentText(db, path), offset);
+  const headingPath = row.heading_ranges
+    ? (fragmentText(db, row)?.heading ?? null)
+    : row.heading_path;
+  return { headingPath, charStart: row.char_start, charEnd: row.char_end };
 }
 
-export function readNoteContent(notePath: string): { content: string } | undefined {
-  return getDb().prepare('SELECT content FROM notes WHERE path = ?').get(notePath) as
-    { content: string } | undefined;
-}
-
-export function readChunksForPaths(uniquePaths: string[]) {
-  const db = getDb();
-  const placeholders = uniquePaths.map(() => '?').join(', ');
-
-  return db
-    .prepare(
-      `SELECT n.path, c.heading_path, c.text, c.chunk_index, c.char_start, c.char_end
-         FROM notes n
-         JOIN chunks c ON c.note_id = n.id
-         WHERE n.path IN (${placeholders})
-         ORDER BY n.path, c.chunk_index`,
-    )
-    .all(...uniquePaths) as Array<{
-    path: string;
-    heading_path: string | null;
-    text: string;
-    chunk_index: number;
-    char_start: number | null;
-    char_end: number | null;
-  }>;
-}
-
-export function createNoteContentReader(): (notePath: string) => { content: string } | undefined {
-  const stmt = getDb().prepare('SELECT content FROM notes WHERE path = ?');
-  return (notePath) => stmt.get(notePath) as { content: string } | undefined;
-}
-
-/**
- * Hard ceiling sqlite-vec enforces on a KNN `k`. Exceeding it throws
- * "k value in knn query too large", which the catch below used to swallow into an
- * empty result — so any search with limit > 819 (k = limit * 5) silently returned
- * nothing, on every vault regardless of size. Clamp instead: k = 4096 already
- * over-fetches far past any sane result count, and the outer LIMIT does the trimming.
- */
+// sqlite-vec caps the number of nearest chunks, not the number of documents.
 const VEC_MAX_K = 4096;
 
+type VectorHit = { chunk_id: number; distance: number; note_id: number; chunk_index: number };
+
+type VectorMetadata = FragmentRow & {
+  char_start: number | null;
+  char_end: number | null;
+  title: string;
+  tags: string;
+  aliases: string | null;
+};
+
+// Rows are ordered by distance, chunk index and note ID. When vec0
+// fills the window, unseen chunks can tie the last row, including a better
+// chunk of a visible note. Only strictly closer minima are final.
+function certified(rows: VectorHit[], k: number, limit: number) {
+  const cutoff = rows.length === k ? rows[k - 1]!.distance : undefined;
+  const seen = new Set<number>();
+  const result = [];
+  for (const row of rows) {
+    if (row.distance === cutoff || result.length === limit) break;
+    if (seen.has(row.note_id)) continue;
+    seen.add(row.note_id);
+    result.push(row);
+  }
+  return result;
+}
+
 export function createVectorReader(
-  queryEmbedding: Float32Array,
+  queryEmbedding: Float32Array | readonly Float32Array[],
   modelName: string | null,
   limit: number,
   predicate?: FilterPredicate,
   excludeLinkedFrom?: string,
 ) {
-  // ── The vector arm's restriction form is the OPPOSITE of the FTS arms', and the
-  // wrong one fails SILENTLY. sqlite-vec pre-filters a KNN ONLY when the restriction
-  // is on its primary key as `vc.chunk_id IN (subquery)`. The correlated
-  // `EXISTS (… WHERE nt.note_id = n.id …)` form — exactly what searchBm25 and
-  // searchFuzzyTitle correctly use — compiles to a POST-filter here: k is taken first
-  // and the restriction then throws the survivors away, so a narrow filter returns 0
-  // rows instead of `limit`. Measured. Do NOT "harmonize" these two forms.
-  // sqlite-vec applies a KNN restriction BEFORE taking k only when it is expressed
-  // positively on the primary key, as `vc.chunk_id IN (subquery)`. `NOT IN` is NOT
-  // recognized by that optimization: k is taken first and the exclusion then discards
-  // the survivors, so a source note whose links fill the top-k returns nothing.
-  // Measured. Everything therefore collapses into ONE positive `IN`, with the
-  // exclusion carried inside it as a `NOT IN` over note ids — cheap there, because by
-  // that point we are already inside a plain SQL subquery rather than the KNN itself.
-  //
-  // Do not "harmonize" this with the correlated EXISTS the FTS arms use: that form
-  // compiles to a post-filter here and silently returns zero rows.
+  // sqlite-vec only pre-filters MATCH through a positive IN on its primary key.
+  // Keep the predicate and all exclusions inside that one subquery.
   const conditions: string[] = [];
   const extraParams: Array<string | number> = [];
 
@@ -206,7 +225,7 @@ export function createVectorReader(
     // hub note). A bound parameter list is impossible — hub notes can have thousands
     // of links and such a list cannot be batched inside a single k-limited KNN.
     conditions.push(
-      `c2.note_id NOT IN (
+      `n2.id NOT IN (
              SELECT n4.id FROM notes n4 WHERE n4.path = ?
              UNION
              SELECT n5.id FROM notes n5 JOIN links l ON l.to_path = n5.path WHERE l.from_path = ?)`,
@@ -214,86 +233,184 @@ export function createVectorReader(
     extraParams.push(excludeLinkedFrom, excludeLinkedFrom);
   }
 
-  const restrictions =
-    conditions.length === 0
-      ? []
-      : [
-          `vc.chunk_id IN (SELECT c2.id FROM chunks c2 JOIN notes n2 ON n2.id = c2.note_id WHERE ${conditions.join(' AND ')})`,
-        ];
-
-  const restrictionSql = restrictions.map((r) => `\n          AND ${r}`).join('');
-
   const db = getDb();
+
+  function eligible(excluded: number[]) {
+    const clauses = excluded.length
+      ? [...conditions, `n2.id NOT IN (${excluded.map(() => '?').join(',')})`]
+      : conditions;
+    return {
+      where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',
+      params: [...extraParams, ...excluded],
+    };
+  }
+
+  function windows(batch: readonly Float32Array[], k: number, excluded: number[]) {
+    const { where, params } = eligible(excluded);
+    const restriction = where
+      ? `AND vc.chunk_id IN (
+      SELECT c2.id FROM notes n2 CROSS JOIN chunks c2 ON c2.note_id = n2.id ${where}
+    )`
+      : '';
+    const values = batch.map((_, i) => `(${i}, ?)`).join(',');
+    const rows = prepareRead<VectorHit & { i: number }>(
+      db,
+      `WITH input(i,q) AS (VALUES ${values})
+      SELECT input.i, vc.chunk_id, vc.distance, c.note_id, c.chunk_index
+      FROM input CROSS JOIN vec_chunks vc JOIN chunks c ON c.id=vc.chunk_id
+      WHERE vc.embedding MATCH input.q AND k = ? ${restriction}
+      ORDER BY input.i, vc.distance, c.chunk_index, c.note_id`,
+    ).all(...batch, k, ...params);
+    const pools = batch.map((): VectorHit[] => []);
+    for (const row of rows) pools[row.i]!.push(row);
+    return pools;
+  }
+
+  // Even a filtered MATCH reads every vector block. At 384 dimensions a
+  // scalar lookup cost about 24x a sequential distance. Stop counting as
+  // soon as another block scan looks cheaper. This only selects the plan.
+  function retryWorthwhile(excluded: number[]) {
+    if (!conditions.length) return true;
+    const { where, params } = eligible(excluded);
+    return (
+      prepareRead(
+        db,
+        `
+      SELECT 1 FROM notes n2 CROSS JOIN chunks c ON c.note_id=n2.id
+      ${where} LIMIT 1 OFFSET (SELECT count(*) / 32 FROM chunks)`,
+      ).get(...params) !== undefined
+    );
+  }
+
+  // Resolve ties and saturated windows exactly. Retain one ranked chunk
+  // per note instead of materializing and sorting all eligible distances.
+  function exact(query: Float32Array, excluded: number[]) {
+    const { where, params } = eligible(excluded);
+    return prepareRead<VectorHit>(
+      db,
+      `
+      WITH remaining AS MATERIALIZED (SELECT n2.id FROM notes n2 ${where})
+      SELECT c.id AS chunk_id, vec_distance_l2(vc.embedding, ?) AS distance,
+             c.note_id, c.chunk_index
+      FROM remaining n2 CROSS JOIN chunks c ON c.id = (
+        SELECT c2.id FROM chunks c2 CROSS JOIN vec_chunks v ON v.chunk_id=c2.id
+        WHERE c2.note_id=n2.id
+        ORDER BY vec_distance_l2(v.embedding, ?), c2.chunk_index LIMIT 1
+      ) CROSS JOIN vec_chunks vc ON vc.chunk_id=c.id
+      ORDER BY distance, c.chunk_index, n2.id LIMIT ?`,
+    ).all(...params, query, query, limit - excluded.length);
+  }
+
   return db.transaction(() => {
     assertEmbeddingModelCompatible(modelName);
-    return (
-      db
-        .prepare(
-          `
-      WITH ranked AS (
-        SELECT vc.chunk_id, vc.distance,
-               c.note_id, c.chunk_index, c.text AS chunk_text, c.heading_path,
-               c.char_start, c.char_end,
-               n.path, n.title, n.tags, n.aliases,
-               ROW_NUMBER() OVER (PARTITION BY c.note_id ORDER BY vc.distance, c.chunk_index) AS row_num
-        FROM vec_chunks AS vc
-        JOIN chunks c ON c.id = vc.chunk_id
-        JOIN notes n ON n.id = c.note_id
-        WHERE vc.embedding MATCH ?
-          AND k = ?${restrictionSql}
-      )
-      SELECT chunk_id, distance, note_id, chunk_index, chunk_text, heading_path,
-             char_start, char_end, path, title, tags, aliases
-      FROM ranked
-      WHERE row_num = 1
-      ORDER BY distance, chunk_index
-      LIMIT ?
+    const queries = queryEmbedding instanceof Float32Array ? [queryEmbedding] : queryEmbedding;
+    const k = Math.min(limit * 5, VEC_MAX_K);
+    // Share SQLite's eligible-id list across source vectors and bound the
+    // number of bindings and intermediate rows crossing into JS.
+    const batchSize = Math.min(64, Math.floor(VEC_MAX_K / k));
+    const winners = new Map<number, VectorHit>();
+    const ordered = () =>
+      [...winners.values()].sort((a, b) => a.distance - b.distance).slice(0, limit);
+    let eligibleCount: number | undefined;
+
+    function nearest(query: Float32Array, pool: VectorHit[]) {
+      const best = certified(pool, k, limit);
+      if (pool.length < k || best.length === limit) return best;
+      const ids = best.map((hit) => hit.note_id);
+      if (eligibleCount === undefined) {
+        const { where, params } = eligible([]);
+        eligibleCount = db
+          .prepare(`SELECT count(*) FROM notes n2 ${where}`)
+          .pluck()
+          .get(...params) as number;
+      }
+      if (eligibleCount === best.length) return best;
+      // A concentrated book can fill even the largest vec0 window. Retry
+      // once without certified documents, preserving all other predicates.
+      if (ids.length && eligibleCount > limit && limit < VEC_MAX_K && retryWorthwhile(ids)) {
+        const retry = windows([query], k, ids)[0]!;
+        const more = certified(retry, k, limit - best.length);
+        best.push(...more);
+        if (retry.length < k || best.length === limit) return best;
+      }
+      return best.concat(
+        exact(
+          query,
+          best.map((hit) => hit.note_id),
+        ),
+      );
+    }
+
+    for (let offset = 0; offset < queries.length; offset += batchSize) {
+      const batch = queries.slice(offset, offset + batchSize);
+      for (const [i, pool] of windows(batch, k, []).entries()) {
+        for (const hit of nearest(batch[i]!, pool)) {
+          const previous = winners.get(hit.note_id);
+          if (previous && previous.distance <= hit.distance) continue;
+          // Stable sort breaks ties by winning source, then chunk and note.
+          // An improved candidate belongs to this source, not its first one.
+          winners.delete(hit.note_id);
+          winners.set(hit.note_id, hit);
+        }
+      }
+      // A discarded note already trails limit distinct notes. It can only
+      // re-enter via a strictly better pair in a later batch.
+      if (winners.size > 2 * limit) {
+        const keep = ordered();
+        winners.clear();
+        for (const hit of keep) winners.set(hit.note_id, hit);
+      }
+    }
+
+    const metadata = prepareRead(
+      db,
+      `
+      SELECT c.start, c.end, c.heading_ranges, c.heading_path, c.char_start, c.char_end,
+             n.path, n.title, n.tags, n.aliases
+      FROM chunks c JOIN notes n ON n.id = c.note_id WHERE c.id = ?
     `,
-        )
-        // `k` is validated by sqlite-vec BEFORE the pre-filter runs, so the VEC_MAX_K
-        // clamp stays regardless of how narrow the restriction is.
-        .all(queryEmbedding, Math.min(limit * 5, VEC_MAX_K), ...extraParams, limit) as Array<{
-        chunk_id: number;
-        distance: number;
-        note_id: number;
-        chunk_index: number;
-        chunk_text: string;
-        heading_path: string | null;
-        char_start: number | null;
-        char_end: number | null;
-        path: string;
-        title: string;
-        tags: string;
-        aliases: string | null;
-      }>
     );
+    return ordered().map(({ chunk_id, distance, note_id, chunk_index }) => ({
+      chunk_id,
+      distance,
+      note_id,
+      chunk_index,
+      ...(metadata.get(chunk_id) as VectorMetadata),
+    }));
   });
 }
 
-export function readSnippetContents(uniquePaths: string[]) {
+export function readFragment(row: FragmentRow) {
+  return fragmentText(getDb(), row);
+}
+
+export function readSnippetContents(uniquePaths: string[], maxChars: number) {
   const db = getDb();
-  const placeholders = uniquePaths.map(() => '?').join(', ');
-  return db
-    .prepare(`SELECT path, title, content FROM notes WHERE path IN (${placeholders})`)
-    .all(...uniquePaths) as Array<{ path: string; title: string | null; content: string | null }>;
+  const rows = db
+    .prepare(
+      `SELECT path,title,excerpt FROM notes WHERE path IN (${uniquePaths.map(() => '?').join(',')})`,
+    )
+    .all(...uniquePaths) as { path: string; title: string; excerpt: string }[];
+  return rows.map((row) => {
+    if (row.excerpt.length >= maxChars) return { ...row, content: row.excerpt };
+    const value = documentText(db, row.path);
+    return { ...row, content: value.text ?? value.excerpt };
+  });
 }
 
 export function readFirstChunkTexts(missingPaths: string[]) {
   const db = getDb();
-  const placeholders = missingPaths.map(() => '?').join(', ');
-  return db
+  const rows = db
     .prepare(
-      `SELECT path, text
-       FROM (
-         SELECT n.path, c.text,
-                ROW_NUMBER() OVER (PARTITION BY n.path ORDER BY c.chunk_index) AS row_num
-         FROM chunks c
-         JOIN notes n ON n.id = c.note_id
-         WHERE n.path IN (${placeholders})
-       )
-       WHERE row_num = 1`,
+      `SELECT n.path,c.start,c.end,c.heading_path,c.heading_ranges
+ FROM notes n JOIN chunks c ON c.id=(SELECT id FROM chunks WHERE note_id=n.id ORDER BY chunk_index LIMIT 1)
+ WHERE n.path IN (${missingPaths.map(() => '?').join(',')})`,
     )
-    .all(...missingPaths) as Array<{ path: string; text: string }>;
+    .all(...missingPaths) as FragmentRow[];
+  return rows.flatMap((row) => {
+    const match = fragmentText(db, row);
+    return match ? [{ path: row.path, text: match.text }] : [];
+  });
 }
 
 // An indexed occurrence can only lead to a stored edge or to the source itself.
@@ -314,16 +431,19 @@ export function readNoteIdentity(notePth: string) {
     { path: string; title: string; tags: string; aliases: string | null } | undefined;
 }
 
-export function listNoteIdentities(FETCH_ALL: number) {
-  const db = getDb();
-  return db
-    .prepare('SELECT path, title, tags, aliases FROM notes ORDER BY title ASC LIMIT ?')
-    .all(FETCH_ALL) as Array<{
+export function listNoteIdentities(predicate: FilterPredicate, limit: number) {
+  const where = predicate.isEmpty ? '' : ` WHERE ${predicate.sql}`;
+  // Make the previous rowid tie order explicit even when the scope index drives the scan.
+  return prepareRead<{
     path: string;
-    title: string;
-    tags: string;
+    title: string | null;
+    tags: string | null;
     aliases: string | null;
-  }>;
+  }>(
+    getDb(),
+    `SELECT n.path, n.title, n.tags, n.aliases FROM notes n${where}
+    ORDER BY n.title, n.id LIMIT ?`,
+  ).iterate(...predicate.params, limit === 0 ? -1 : limit);
 }
 
 /** Preserve acquisition failure before callers enter their query fallback blocks. */

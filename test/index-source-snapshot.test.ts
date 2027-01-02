@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeEach, it, vi } from 'vitest';
 import { ContentFilterError, type ContentFilter } from '../src/indexing/content-filter.js';
+import { digest } from '../src/storage/document-text.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
@@ -85,12 +86,15 @@ it.each(['before', 'after'] as const)(
       writeFileSync(path.join(vault, 'b.md'), 'Untouched sibling remains searchable.');
       await startBackgroundIndexing(run, 512);
       assert.deepEqual(storage.getIndexFailures(), failed);
-      assert.equal(storage.getNoteByPath('a.md')?.content, 'Original safe snapshot.');
-      assert.equal(storage.getNoteByPath('b.md')?.content, 'Untouched sibling remains searchable.');
+      assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest('Original safe snapshot.'));
+      assert.equal(
+        storage.getNoteByPath('b.md')?.content_hash,
+        digest('Untouched sibling remains searchable.'),
+      );
 
       writeFileSync(file, 'Healthy edited source.');
       await startBackgroundIndexing(run, 512);
-      assert.equal(storage.getNoteByPath('a.md')?.content, 'Healthy edited source.');
+      assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest('Healthy edited source.'));
       assert.deepEqual(storage.getIndexFailures(), []);
     });
   },
@@ -130,8 +134,8 @@ it('does not attach an old filtering failure to an edit made during filtering', 
     assert.equal(storage.getIndexFailures()[0]?.attempts, 1);
     await startBackgroundIndexing(run, 512);
     assert.equal(
-      storage.getNoteByPath('a.md')?.content,
-      'Healthy edit while the old filter is running.',
+      storage.getNoteByPath('a.md')?.content_hash,
+      digest('Healthy edit while the old filter is running.'),
     );
     assert.deepEqual(storage.getIndexFailures(), []);
   });
@@ -154,15 +158,15 @@ it('records publication failures against the snapshot obtained by rereading a ch
       assert.equal(failed[0]?.attempts, 1);
       await startBackgroundIndexing(run, 512);
       assert.deepEqual(storage.getIndexFailures(), failed);
-      assert.equal(storage.getNoteByPath('a.md')?.content, 'Original safe snapshot.');
+      assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest('Original safe snapshot.'));
     } finally {
       commit.mockRestore();
     }
     // An explicit foreground request can retry even if the source is unchanged.
     assert.equal(await indexFile(run, file, 512), 'indexed');
     assert.equal(
-      storage.getNoteByPath('a.md')?.content,
-      'Edited source consumed after the read race.',
+      storage.getNoteByPath('a.md')?.content_hash,
+      digest('Edited source consumed after the read race.'),
     );
     assert.deepEqual(storage.getIndexFailures(), []);
   });
@@ -183,12 +187,12 @@ it('bounds changing reads, preserves the indexed snapshot and recovers once edit
     assert.equal(typeof result, 'object');
     if (typeof result === 'object') assert.match(result.error, /kept changing/i);
     assert.ok(reads > 0 && reads <= 2, `Read ${reads} changing snapshots`);
-    assert.equal(storage.getNoteByPath('a.md')?.content, 'Original safe snapshot.');
+    assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest('Original safe snapshot.'));
     assert.equal(storage.getIndexFailures()[0]?.attempts, 1);
     vi.mocked(readFile).mockImplementation(originalRead);
     writeFileSync(file, 'Settled source.');
     await startBackgroundIndexing(run, 512);
-    assert.equal(storage.getNoteByPath('a.md')?.content, 'Settled source.');
+    assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest('Settled source.'));
     assert.deepEqual(storage.getIndexFailures(), []);
   });
 });
@@ -213,8 +217,55 @@ it('preserves the original preparation error and its diagnostic code during a fu
     assert.equal(failures.length, 1);
     assert.equal(failures[0]?.operation, 'rebuild');
     assert.equal(failures[0]?.code, 'ECONNRESET');
-    assert.equal(storage.getNoteByPath('a.md')?.content, 'Original safe snapshot.');
+    assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest('Original safe snapshot.'));
   } finally {
     await service.close();
   }
+});
+
+it('replaces an equal-length source even when the editor restores mtime', async () => {
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    const edited = 'Original safe snapshot.'.replace('safe', 'next');
+    writeFileSync(file, edited);
+    utimesSync(file, 1, 1);
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(storage.getNoteByPath('a.md')?.content_hash, digest(edited));
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+  });
+});
+
+it('rejects a linked file or ancestor before extraction', async () => {
+  const outside = mkdtempSync(path.join(tmpdir(), 'ohs-other-'));
+  try {
+    const target = path.join(outside, 'foreign.md');
+    writeFileSync(target, 'foreign document');
+    symlinkSync(target, path.join(vault, 'linked.md'));
+    symlinkSync(outside, path.join(vault, 'folder'), 'dir');
+    const { prepareIndexFile } = await import('../src/indexing/indexer.js');
+    await storage.withTestIndexRun(async (run) => {
+      for (const rel of ['linked.md', 'folder/foreign.md']) {
+        await assert.rejects(
+          prepareIndexFile(run, path.join(vault, rel), 512, { isIgnored: () => false }),
+          /symbolic link/i,
+        );
+      }
+      assert.equal(vi.mocked(readFile).mock.calls.length, 0);
+    });
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+it('keeps YAML parser excerpts out of errors and durable failures', async () => {
+  writeFileSync(file, '---\ntitle: [bad\n%%PRIVATE%%\n');
+  await storage.withTestIndexRun(async (run) => {
+    const result = await indexFile({ ...run, contentFilter: filter }, file, 512);
+    assert.ok(typeof result === 'object');
+    assert.doesNotMatch(result.error, /PRIVATE/);
+    assert.match(result.error, /frontmatter/i);
+    const failures = storage.getIndexFailures();
+    assert.equal(failures.length, 1);
+    assert.doesNotMatch(JSON.stringify(failures), /PRIVATE/);
+  });
 });

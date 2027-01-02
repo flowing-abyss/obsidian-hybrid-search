@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 interface NoteSourceReader {
+  fingerprint(notePath: string): string;
   read(notePath: string): string | null;
 }
 
@@ -59,29 +60,71 @@ export function createNoteSourceReader(vaultPath: string): NoteSourceReader {
     return normalized;
   };
 
-  const resolveSource = (notePath: string): string | null => {
+  // The vault itself may be a symlink. Entries beneath it come from the index
+  // and must never redirect a lookup into another vault, including after a move.
+  const locate = (notePath: string) => {
+    const components = notePath.split('/');
+    if (
+      path.isAbsolute(notePath) ||
+      components.some(
+        (c) => !c || c === '..' || c === '.' || (process.platform === 'win32' && /[\\:]/.test(c)),
+      )
+    )
+      throw readError(notePath, new Error('Invalid source path'));
     let directory = vaultPath;
-    for (const component of notePath.split('/')) {
-      const matches = readNames(directory, notePath)?.get(component.normalize('NFD'));
-      if (!matches?.length) return null;
-      if (matches.length > 1) {
-        throw new Error(`Cannot read note ${notePath}: ambiguous normalized path`);
+    try {
+      for (const [i, component] of components.entries()) {
+        let file = path.join(directory, component);
+        let stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (!stat) {
+          const matches = readNames(directory, notePath)?.get(component.normalize('NFD'));
+          if (!matches?.length) return null;
+          if (matches.length > 1) throw new Error('ambiguous normalized path');
+          file = path.join(directory, matches[0]!);
+          stat = fs.lstatSync(file);
+        }
+        if (stat.isSymbolicLink()) throw new Error('Source is a symlink');
+        directory = file;
+        if (!stat.isDirectory())
+          return i === components.length - 1 && stat.isFile() ? { file, stat } : null;
       }
-      directory = path.join(directory, matches[0]!);
+    } catch (error) {
+      if (isMissing(error)) return null;
+      if (error instanceof Error && error.message === 'ambiguous normalized path')
+        throw new Error(`Cannot read note ${notePath}: ambiguous normalized path`, {
+          cause: error,
+        });
+      throw readError(notePath, error);
     }
-    return directory;
+    throw readError(notePath, { code: 'EISDIR' });
   };
-
   return {
+    fingerprint(notePath) {
+      const entry = locate(notePath);
+      if (!entry) return '';
+      const { dev, ino, size, mtimeMs, ctimeMs } = entry.stat;
+      return [dev, ino, size, mtimeMs, ctimeMs].join('/');
+    },
     read(notePath) {
-      let raw = readFile(path.join(vaultPath, notePath), notePath);
-      if (raw === null) {
-        const resolved = resolveSource(notePath);
-        if (resolved === null) return null;
-        raw = readFile(resolved, notePath);
-        if (raw === null) return null;
-      }
-      return raw;
+      const entry = locate(notePath);
+      return entry ? readFile(entry.file, notePath) : null;
     },
   };
+}
+
+/** Treat the selected root as authoritative, including a symlink spelling of
+ * the vault itself. No descendant may redirect indexing outside that root. */
+export function statNoteSource(root: string, fullPath: string): fs.Stats {
+  const relative = path.relative(root, fullPath);
+  const components = relative.split(path.sep);
+  if (!relative || path.isAbsolute(relative) || components[0] === '..')
+    throw new Error('Invalid source path outside the vault');
+  let current = path.resolve(root);
+  for (const [index, component] of components.entries()) {
+    current = path.join(current, component);
+    const stat = fs.lstatSync(current);
+    if (stat.isSymbolicLink()) throw new Error('Cannot index a symbolic link in the vault');
+    if (index === components.length - 1) return stat;
+  }
+  throw new Error('Invalid source path');
 }

@@ -49,6 +49,7 @@ vi.stubEnv('OPENAI_API_KEY', 'fixture');
 vi.stubEnv('OPENAI_EMBEDDING_MODEL', 'text-embedding-3-small');
 
 const storage = await import('./helpers/owned-storage.js');
+const { digest, documentText } = await import('../src/storage/document-text.js');
 const { indexFile, prepareIndexFile } = await import('../src/indexing/indexer.js');
 const stage = await import('../src/storage/index-rebuild.js');
 const { getEmbeddingDim, clearOllamaSemaphore } = await import('../src/inference/embedder.js');
@@ -107,20 +108,38 @@ async function index(files: Record<string, string>, patterns = rule, contextLeng
   }
 }
 
+function assertProjection(notePath: string, expected: string) {
+  assert.equal(storage.getNoteByPath(notePath)?.content_hash, digest(expected));
+  assert.equal(documentText(storage.getDb(), notePath).text, expected);
+}
+
 function chunks(notePath: string) {
-  return storage
+  const projection = documentText(storage.getDb(), notePath).text;
+  assert.ok(projection !== null);
+  const rows = storage
     .getDb()
     .prepare(
-      `SELECT text, heading_path, char_start, char_end, source_spans
+      `SELECT start, end, heading_path, heading_ranges, char_start, char_end, source_spans
     FROM chunks WHERE note_id=(SELECT id FROM notes WHERE path=?) ORDER BY chunk_index`,
     )
     .all(notePath) as Array<{
-    text: string;
+    start: number;
+    end: number;
     heading_path: string | null;
+    heading_ranges: string | null;
     char_start: number;
     char_end: number;
     source_spans: string | null;
   }>;
+  return rows.map((row) => {
+    assert.ok(0 <= row.start && row.start < row.end && row.end <= projection.length);
+    const heading = row.heading_ranges
+      ? (JSON.parse(row.heading_ranges) as [number, number][])
+          .map(([start, end]) => projection.slice(start, end))
+          .join(' > ')
+      : row.heading_path;
+    return { ...row, heading, text: projection.slice(row.start, row.end) };
+  });
 }
 
 function assertSourceMap(notePath: string, source: string) {
@@ -207,7 +226,7 @@ it('keeps the filtered projection throughout SQLite, HTTP embedding, retrieval a
   assert.equal(await getEmbeddingDim({ refresh: true }), 4);
   await index({ 'Public target.md': 'Other planetary research.', 'projection.md': raw });
   const note = storage.getNoteByPath('projection.md')!;
-  assert.ok(!note.content.includes('hiddenneedle'));
+  assertProjection('projection.md', body.replace(/%%[^\n]*?%%/, ' ').replace(/%%[\s\S]*?%%/, '\n'));
   assert.deepEqual(JSON.parse(note.tags), ['yaml-tag', 'visible-tag']);
   assert.equal(note.title, 'Public title');
   const original = readNotes(['projection.md'])[0];
@@ -248,7 +267,7 @@ it('keeps the filtered projection throughout SQLite, HTTP embedding, retrieval a
 
 it('preserves default comments and contiguous offsets when no patterns are configured', async () => {
   await index({ 'projection.md': raw }, '');
-  assert.equal(storage.getNoteByPath('projection.md')?.content, body);
+  assertProjection('projection.md', body);
   assert.ok(inputs.some((text) => text.includes('hiddenneedle')));
   assert.equal((await search('hiddenneedle', { mode: 'fulltext' }))[0]?.path, 'projection.md');
   assert.ok(assertSourceMap('projection.md', body).every((row) => row.source_spans === null));
@@ -256,7 +275,7 @@ it('preserves default comments and contiguous offsets when no patterns are confi
 
 it('indexes title metadata for an entirely removed body without embedding the removed text', async () => {
   await index({ 'empty.md': '---\ntitle: Empty retained title\n---\n%% hiddenneedle %%' });
-  assert.equal(storage.getNoteByPath('empty.md')?.content, '');
+  assertProjection('empty.md', '');
   assert.deepEqual(chunks('empty.md'), []);
   assert.equal(inputs.length, 0);
   assert.equal((await search('retained', { mode: 'fulltext' }))[0]?.path, 'empty.md');
@@ -305,13 +324,10 @@ it('persists separator-only recovery leaves without inventing retained source ch
 it('removes a large generated drawing payload before chunking and keeps no-match text exact', async () => {
   const source = `Visible planetary caption.\n%%${'drawing-data,'.repeat(Math.ceil((16 * 1024 * 1024) / 13))}%%\nVisible end.`;
   await index({ 'drawing.md': source, 'no-match.md': 'Visible unchanged 😀\r\nSecond paragraph.' });
-  assert.ok(storage.getNoteByPath('drawing.md')!.content.length < 100);
+  assertProjection('drawing.md', 'Visible planetary caption.\n \nVisible end.');
   assertSourceMap('drawing.md', source);
   assert.ok(inputs.every((text) => text.length < 200));
-  assert.equal(
-    storage.getNoteByPath('no-match.md')!.content,
-    'Visible unchanged 😀\r\nSecond paragraph.',
-  );
+  assertProjection('no-match.md', 'Visible unchanged 😀\r\nSecond paragraph.');
   assert.ok(chunks('no-match.md').every((row) => row.source_spans === null));
 });
 
@@ -395,7 +411,7 @@ it('rejects a prepared note with a different policy before replacing staged cont
       });
       stage.publishRebuild(owner.lease, id);
       assert.equal(storage.getActiveContentPolicySignature(), filter.signature);
-      assert.ok(!storage.getNoteByPath('proof.md')!.content.includes('hiddenneedle'));
+      assertProjection('proof.md', 'Visible   body.');
       assert.equal(
         storage
           .getDb()

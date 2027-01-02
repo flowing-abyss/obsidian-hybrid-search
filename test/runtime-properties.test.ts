@@ -1,6 +1,6 @@
 // Bounded, reproducible properties. fast-check reports seed/path for every failure;
 // set FC_SEED and FC_PATH to replay a shrunk case with the focused test name.
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -51,8 +51,8 @@ const unicodeWord = fc
   })
   .map((letters) => letters.join(''));
 
-it('Unicode chunks recover source slices and refinement preserves complete input coverage', () => {
-  fc.assert(
+it('Unicode chunks recover source slices and refinement preserves complete input coverage', async () => {
+  await fc.assert(
     fc.property(
       fc.array(unicodeWord, { minLength: 8, maxLength: 50 }),
       fc.integer({ min: 12, max: 60 }),
@@ -101,8 +101,8 @@ const filter = (values: fc.Arbitrary<string>) =>
     { maxLength: 4 },
   );
 
-it('SQLite filter predicates obey independent AND/OR/exclusion set semantics', () => {
-  fc.assert(
+it('SQLite filter predicates obey independent AND/OR/exclusion set semantics', async () => {
+  await fc.assert(
     fc.property(
       fc.array(
         fc.record({
@@ -176,12 +176,12 @@ function snapshot() {
   return {
     notes: connection
       .prepare(
-        'SELECT path, title, tags, aliases, content, frontmatter, hash FROM notes ORDER BY path',
+        'SELECT path, title, tags, aliases, content_hash, frontmatter, hash FROM notes ORDER BY path',
       )
       .all(),
     chunks: connection
       .prepare(
-        'SELECT n.path, c.chunk_index, c.text, c.heading_path, c.char_start, c.char_end, c.embedding_status, hex(v.embedding) AS embedding FROM chunks c JOIN notes n ON n.id=c.note_id JOIN vec_chunks v ON v.chunk_id=c.id ORDER BY n.path, c.chunk_index',
+        'SELECT n.path, c.chunk_index, c.start,c.end, c.heading_path, c.char_start, c.char_end, c.embedding_status, hex(v.embedding) AS embedding FROM chunks c JOIN notes n ON n.id=c.note_id JOIN vec_chunks v ON v.chunk_id=c.id ORDER BY n.path, c.chunk_index',
       )
       .all(),
     links: connection.prepare('SELECT * FROM links ORDER BY from_path, to_path').all(),
@@ -208,7 +208,7 @@ async function searchSnapshot() {
 }
 it('incremental edits, renames and deletes equal a fresh index of final files', async () => {
   await fc.assert(
-    fc.asyncProperty(
+    fc.property(
       fc.array(
         fc.record({
           slot: fc.integer({ min: 0, max: 3 }),

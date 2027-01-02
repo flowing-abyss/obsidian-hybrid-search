@@ -908,13 +908,15 @@ describe('issue #55 – index entry points and saved-version migration', () => {
     for (const rel of [...kept, removed]) {
       const raw = '# Saved\n\nBody of ' + rel;
       write(rel, raw);
+      const stat = statSync(path.join(vaultDir, rel));
       upsertNote({
         path: rel,
         title: rel,
         tags: [],
         content: raw,
-        hash: createHash('md5').update(raw).digest('hex'),
-        mtime: statSync(path.join(vaultDir, rel)).mtimeMs,
+        hash: createHash('sha256').update(raw).digest('hex'),
+        mtime: stat.mtimeMs,
+        sourceCtime: stat.ctimeMs,
         chunks: [{ text: raw, embedding: EMBEDDING }],
       });
     }
@@ -925,7 +927,7 @@ describe('issue #55 – index entry points and saved-version migration', () => {
         note: getDb().prepare('SELECT * FROM notes WHERE path = ?').get(rel),
         chunks: getDb()
           .prepare(
-            'SELECT c.id, c.note_id, c.text, hex(v.embedding) AS vector FROM chunks c ' +
+            'SELECT c.id, c.note_id, c.start,c.end, hex(v.embedding) AS vector FROM chunks c ' +
               'JOIN notes n ON n.id = c.note_id JOIN vec_chunks v ON v.chunk_id = c.id ' +
               'WHERE n.path = ? ORDER BY c.id',
           )
@@ -976,7 +978,7 @@ describe('issue #55 – index entry points and saved-version migration', () => {
         title: rel,
         tags: [],
         content: raw,
-        hash: createHash('md5').update(raw).digest('hex'),
+        hash: createHash('sha256').update(raw).digest('hex'),
         mtime: statSync(path.join(vaultDir, rel)).mtimeMs,
         chunks: [{ text: raw, embedding: EMBEDDING }],
       });

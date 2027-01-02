@@ -120,7 +120,7 @@ it.each(['embedding', 'publication'] as const)(
     process.stderr.isTTY = true;
     notes(2);
     await service.reindex();
-    const previous = db.getNoteByPath('note-0.md')!.content;
+    const previous = db.getNoteByPath('note-0.md')!.content_hash;
     output = '';
     if (failure === 'embedding') {
       vi.mocked(embedder.embedDetailed).mockRejectedValue(new Error('embedding rejected'));
@@ -133,7 +133,7 @@ it.each(['embedding', 'publication'] as const)(
     assert.match(output, /0% \(0\/2 notes\)/);
     assert.ok(output.endsWith('\n'), 'failure must leave diagnostics on a fresh line');
     assert.doesNotMatch(output, /Done/);
-    assert.equal(db.getNoteByPath('note-0.md')!.content, previous);
+    assert.equal(db.getNoteByPath('note-0.md')!.content_hash, previous);
   },
 );
 

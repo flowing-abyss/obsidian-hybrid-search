@@ -74,3 +74,19 @@ it.skipIf(process.platform === 'darwin')('rejects ambiguous normalized physical 
   fs.writeFileSync(path.join(vault, 'Åe\u0301.md'), 'Second');
   expect(() => createNoteSourceReader(vault).read('Åé.md'.normalize('NFD'))).toThrow(/ambiguous/i);
 });
+
+it('rejects traversal and links to a file outside the selected vault', () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'ohs-outside-'));
+  const inside = fs.mkdtempSync(path.join(os.tmpdir(), 'ohs-inside-'));
+  try {
+    const name = 'outside.md';
+    fs.writeFileSync(path.join(outside, name), 'wrong vault');
+    const reader = createNoteSourceReader(inside);
+    expect(() => reader.read('../' + path.basename(outside) + '/' + name)).toThrow(/Cannot read/);
+    fs.symlinkSync(outside, path.join(inside, 'escape'), 'junction');
+    expect(() => reader.read('escape/' + name)).toThrow(/Cannot read/);
+  } finally {
+    fs.rmSync(inside, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});

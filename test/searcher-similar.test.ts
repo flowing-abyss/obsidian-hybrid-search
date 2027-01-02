@@ -9,7 +9,7 @@ process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 vi.resetModules();
 
 const dbModule = await import('./helpers/owned-storage.js');
-const { closeDb, openDb, initVecTable, upsertNote, upsertLinks } = dbModule;
+const { closeDb, openDb, initVecTable, upsertSearchNote: upsertNote, upsertLinks } = dbModule;
 
 // Mock embedder before importing searcher so live bindings pick up the mock
 const embedder = await import('../src/inference/embedder.js');
@@ -170,8 +170,7 @@ describe('scope and frontmatter arms of the filter resolver', () => {
     //   - `middling` scores below the 21 distance-0 notes, so it cannot survive an
     //     unfiltered top-3 -> catches the filter-after-truncation defect.
     //   - it sorts last by title among the 25 frontmatter matches, and
-    //     getMatchingNotesByFrontmatter orders by title ASC, so any LIMIT other
-    //     than -1 drops it -> catches the `-1` regression the comment warns about.
+    //     truncating by title before ranking would drop it.
     for (let i = 0; i < 24; i++) {
       upsertNote({
         path: `fm/filler-${i}.md`,

@@ -1,4 +1,4 @@
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   mapContentRange,
@@ -206,11 +206,11 @@ describe('content projection', () => {
     }
   });
 
-  it('reconstructs generated Unicode slices without a per-character offset map', () => {
+  it('reconstructs generated Unicode slices without a per-character offset map', async () => {
     const retained = fc
       .array(fc.constantFrom('a', 'б', '😀', '\r\n', ' '), { maxLength: 20 })
       .map((parts) => parts.join(''));
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(retained, { minLength: 2, maxLength: 12 }), (parts) => {
         const source = parts.join('%%hidden%%');
         const projection = projectContent(source, parseContentIgnorePatterns('/%%hidden%%/g'));

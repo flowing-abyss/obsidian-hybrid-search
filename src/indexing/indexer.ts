@@ -3,27 +3,18 @@ import { createHash } from 'node:crypto';
 import { readdirSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { CONTENT_POLICY_IDENTITY } from '../content/content-ignore.js';
 import {
-  chunkNote,
-  createChunkBoundaryIndex,
-  estimateTokens,
-  refineChunksToFit,
-  type Chunk,
-} from '../content/chunker.js';
-import { CONTENT_POLICY_IDENTITY, mapContentRange } from '../content/content-ignore.js';
-import {
-  extractMarkdownReferences,
-  resolveMarkdownNoteLinks,
-} from '../content/markdown-references.js';
-import { extractMarkdownNote, extractNoteTags, parseWikilinks } from '../content/note-extractor.js';
+  markdownDocument,
+  markdownTargets,
+  type DocumentSource,
+  type DocumentTargets,
+} from '../content/document.js';
+import { resolveMarkdownNoteLinks } from '../content/markdown-references.js';
+import { parseWikilinks } from '../content/note-extractor.js';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { createWikiTargetResolver } from '../content/wikilinks.js';
-import {
-  activeModelName,
-  embedDetailed,
-  getDocumentTokenPolicy,
-  prepareEmbeddingInput,
-} from '../inference/embedder.js';
+import { activeModelName } from '../inference/embedder.js';
 import { config } from '../runtime/config.js';
 import type { ChunkPolicy } from '../storage/db.js';
 import {
@@ -32,7 +23,6 @@ import {
   commitIndexedNote,
   deleteNote,
   getNoteMeta,
-  getStoredEmbeddingDim,
   hasIndexFailure,
   IndexStorageError,
   readIndexOwner,
@@ -47,7 +37,6 @@ import {
 import { IndexLeaseLostError } from '../storage/index-ownership.js';
 import {
   getExistingNotePathSet,
-  getReusableEmbeddings,
   readWikiCatalogRows,
   storePopulateMissingLinks,
   storePopulateMissingMarkdownReferences,
@@ -61,17 +50,14 @@ import {
   createIgnorePolicyForFiles,
   type IgnorePolicy,
 } from '../vault/ignore.js';
-import {
-  createDocumentTextProjector,
-  embedChunksWithRecovery,
-  type EmbeddedChunk,
-} from './chunk-embedding.js';
+import { statNoteSource } from '../vault/note-source.js';
 import { prepareChunkPolicy } from './chunk-policy.js';
 import {
   ContentFilterBatchCancelledError,
   ContentFilterError,
   type ContentFilter,
 } from './content-filter.js';
+import { assertIndexRun, prepareDocument } from './document.js';
 import { reportIndexProgress, type IndexRunContext as OwnerRunContext } from './index-owner.js';
 import { retryIndexWrite } from './index-write.js';
 
@@ -90,13 +76,6 @@ export interface IndexResult {
   indexed: number;
   skipped: number;
   errors: Array<{ path: string; error: string }>;
-}
-
-function assertIndexRun(run: IndexRunContext): void {
-  run.signal.throwIfAborted();
-  const owner = readIndexOwner();
-  if (owner.token !== run.lease.token || owner.expiresAt <= Date.now())
-    throw new IndexLeaseLostError();
 }
 
 function recoverDatabaseForIndexing(run: IndexRunContext): void {
@@ -218,16 +197,13 @@ function toVaultRelativePath(fullPath: string): string {
 
 function resolveMarkdownReferencesForNote(
   fromPath: string,
-  content: string,
-  existingPaths = getExistingNotePathSet(),
-): { links: string[]; urls: string[] } {
-  const references = extractMarkdownReferences(content);
-  const links = resolveMarkdownNoteLinks(
-    fromPath,
-    references.localDestinations.map((link) => link.destination),
-    existingPaths,
-  );
-  return { links, urls: references.urls };
+  targets: DocumentTargets,
+  existingPaths: Set<string>,
+) {
+  return {
+    links: resolveMarkdownNoteLinks(fromPath, targets.local, existingPaths),
+    urls: targets.urls,
+  };
 }
 
 function* walkDir(dir: string, policy: Pick<IgnorePolicy, 'isIgnored'>): Generator<string> {
@@ -283,16 +259,11 @@ export function scanVault(
 }
 
 export type PreparedFile =
-  | {
+  | (Awaited<ReturnType<typeof preparePublication>> & {
       kind: 'prepared';
-      note: PreparedIndexNote;
-      frontmatterRaw: string;
-      modelName: string;
-      contentPolicySignature: string;
-      chunkPolicy?: ChunkPolicy;
-      fingerprint: { mtimeMs: number; size: number };
-    }
-  | { kind: 'unchanged'; path: string; mtime: number; updateMtime: boolean }
+      fingerprint: { mtimeMs: number; ctimeMs: number; size: number };
+    })
+  | { kind: 'unchanged'; path: string; mtime: number; ctime: number; updateMtime: boolean }
   | { kind: 'ignored' }
   | { kind: 'missing'; path: string };
 
@@ -308,8 +279,13 @@ class SourcePreparationError extends Error {
 async function readStableSource(fullPath: string, stat: Stats) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const raw = await readFile(fullPath, 'utf-8');
-    const current = statSync(fullPath);
-    if (current.mtimeMs === stat.mtimeMs && current.size === stat.size) return { stat, raw };
+    const current = statNoteSource(config.vaultPath, fullPath);
+    if (
+      current.mtimeMs === stat.mtimeMs &&
+      current.ctimeMs === stat.ctimeMs &&
+      current.size === stat.size
+    )
+      return { stat, raw };
     stat = current;
   }
   throw new Error(
@@ -339,16 +315,29 @@ async function prepareIndexFileWithSource(
   if (policy.isIgnored(relPath)) return { kind: 'ignored' };
   let stat: Stats;
   let raw: string;
+  let hash: string;
   try {
-    stat = statSync(fullPath);
+    stat = statNoteSource(config.vaultPath, fullPath);
     const existing = force ? undefined : getNoteMeta(relPath);
-    if (existing && existing.mtime === stat.mtimeMs) {
-      return { kind: 'unchanged', path: relPath, mtime: stat.mtimeMs, updateMtime: false };
+    if (existing && existing.mtime === stat.mtimeMs && existing.source_ctime === stat.ctimeMs) {
+      return {
+        kind: 'unchanged',
+        path: relPath,
+        mtime: stat.mtimeMs,
+        ctime: stat.ctimeMs,
+        updateMtime: false,
+      };
     }
     ({ stat, raw } = await readStableSource(fullPath, stat));
-    const hash = createHash('md5').update(raw).digest('hex');
+    hash = createHash('sha256').update(raw).digest('hex');
     if (existing && existing.hash === hash) {
-      return { kind: 'unchanged', path: relPath, mtime: stat.mtimeMs, updateMtime: true };
+      return {
+        kind: 'unchanged',
+        path: relPath,
+        mtime: stat.mtimeMs,
+        ctime: stat.ctimeMs,
+        updateMtime: true,
+      };
     }
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
@@ -359,7 +348,7 @@ async function prepareIndexFileWithSource(
   // A later edit must not be suppressed by a failure from this source snapshot.
   const fingerprint = sourceFingerprint(run, stat);
   try {
-    return await prepareIndexSource(run, fullPath, contextLength, stat, raw);
+    return await prepareIndexSource(run, fullPath, contextLength, stat, raw, hash);
   } catch (error) {
     throw new SourcePreparationError(fingerprint, error);
   }
@@ -371,173 +360,81 @@ async function prepareIndexSource(
   contextLength: number,
   stat: Stats,
   raw: string,
+  hash: string,
 ): Promise<Extract<PreparedFile, { kind: 'prepared' }>> {
   const relPath = toVaultRelativePath(fullPath);
-  const modelName = activeModelName();
-  const contentPolicySignature = contentPolicyForRun(run);
-  const hash = createHash('md5').update(raw).digest('hex');
-  const extracted = extractMarkdownNote(raw, path.basename(fullPath, '.md'));
-  const { frontmatter, frontmatterRaw, title, aliases } = extracted;
-  const projection = run.contentFilter
-    ? await run.contentFilter.project(extracted.content, { signal: run.signal })
-    : null;
-  const content = projection?.text ?? extracted.content;
-  const tags = projection?.segments ? extractNoteTags(content, frontmatter) : extracted.tags;
-  const semanticChunks = chunkNote(content, contextLength).filter(
-    (chunk) => chunk.text.trim().length > 0,
+  const filter = run.contentFilter;
+  const publication = await preparePublication(
+    run,
+    {
+      path: relPath,
+      version: hash,
+      mtime: stat.mtimeMs,
+      extract: (signal) =>
+        markdownDocument(
+          raw,
+          path.basename(fullPath, '.md'),
+          contextLength,
+          filter ? (body) => filter.project(body, { signal }) : undefined,
+        ),
+    },
+    contextLength,
   );
-  let embeddedChunks: EmbeddedChunk[] = [];
-  let embeddingContext: string | null = null;
-  if (semanticChunks.length > 0) {
-    assertIndexRun(run);
-    const boundaryIndex = createChunkBoundaryIndex(content);
-    // Semantic splitting may retain a long fallback when all sections/windows
-    // are too short. Enforce the body budget independently of the model limit.
-    const bodyChunks = refineChunksToFit(
-      content,
-      semanticChunks,
-      contextLength,
-      estimateTokens,
-      config.chunkOverlap,
-      boundaryIndex,
-    );
-    if (bodyChunks.some((chunk) => estimateTokens(chunk.text) > contextLength)) {
-      throw new Error(
-        `Chunk size ${contextLength} is too small for this note. Increase OBSIDIAN_CHUNK_TOKENS and run ohs reindex --force.`,
-      );
-    }
-    const tokenPolicy = await getDocumentTokenPolicy(run.chunkPolicy?.contextLength);
-    const project = createDocumentTextProjector(title, tokenPolicy);
-    const chunks = refineChunksToFit(
-      content,
-      bodyChunks,
-      tokenPolicy.limit,
-      (body, headingChain) => tokenPolicy.count(project(body, headingChain)),
-      config.chunkOverlap,
-      boundaryIndex,
-    );
-    const inputHashes = new WeakMap<Chunk, string>();
-    const rememberInput = (chunk: Chunk, input: string): void => {
-      inputHashes.set(
-        chunk,
-        createHash('sha256')
-          .update(JSON.stringify(prepareEmbeddingInput(input, 'document')))
-          .digest('hex'),
-      );
-    };
-    const inputContext = (prepared: readonly Chunk[]): string => {
-      const digest = createHash('sha256').update(
-        JSON.stringify([
-          'document-input-sha256-v2',
-          modelName,
-          config.apiBaseUrl,
-          tokenPolicy.limit,
-        ]),
-      );
-      for (const chunk of prepared) {
-        const fingerprint = inputHashes.get(chunk);
-        if (fingerprint === undefined) throw new Error('Prepared embedding input is missing');
-        digest.update(fingerprint);
-      }
-      return digest.digest('hex');
-    };
-    const dimension = run.reuseEmbeddings ? getStoredEmbeddingDim() : null;
-    const preparedInputs =
-      run.reuseEmbeddings && dimension !== null
-        ? chunks.map((chunk) => {
-            const input = project(chunk.text, chunk.headingChain);
-            rememberInput(chunk, input);
-            return input;
-          })
-        : undefined;
-    const candidateContext = preparedInputs ? inputContext(chunks) : null;
-    const reusable =
-      candidateContext !== null && dimension !== null
-        ? getReusableEmbeddings({
-            path: relPath,
-            hash,
-            title,
-            content,
-            modelName,
-            dimension,
-            embeddingContext: candidateContext,
-            chunks: chunks.map((chunk) => ({
-              text: chunk.text,
-              headingPath: chunk.headingChain.length ? chunk.headingChain.join(' > ') : null,
-            })),
-          })
-        : null;
-    embeddedChunks = reusable
-      ? chunks.map((chunk, index) => ({ chunk, embedding: reusable[index]! }))
-      : await embedChunksWithRecovery({
-          source: content,
-          chunks,
-          preparedInputs,
-          boundaryIndex,
-          project,
-          onPreparedInput: rememberInput,
-          embed: (texts) => {
-            assertIndexRun(run);
-            return embedDetailed(texts, 'document', { signal: run.signal });
-          },
-        });
-    // Recovery keeps each accepted leaf object, but may replace and reorder the
-    // initial chunks. Only an identical accepted sequence can use its earlier proof.
-    embeddingContext =
-      candidateContext !== null &&
-      embeddedChunks.length === chunks.length &&
-      embeddedChunks.every(({ chunk }, index) => chunk === chunks[index])
-        ? candidateContext
-        : inputContext(embeddedChunks.map(({ chunk }) => chunk));
-  }
-  assertIndexRun(run);
+  publication.note.sourceCtime = stat.ctimeMs;
   return {
     kind: 'prepared',
-    frontmatterRaw,
+    fingerprint: { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size },
+    ...publication,
+  };
+}
+
+/** Prepare outside the write transaction. Keep provenance paired with the accepted leaves. */
+export async function preparePublication(
+  run: IndexRunContext,
+  source: DocumentSource,
+  contextLength: number,
+) {
+  const modelName = activeModelName();
+  const contentPolicySignature = contentPolicyForRun(run);
+  const chunkPolicy = run.chunkPolicy;
+  const note = await prepareDocument(run, source, contextLength);
+  return {
+    note,
     modelName,
     contentPolicySignature,
-    chunkPolicy: run.chunkPolicy,
-    fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
-    note: {
-      path: relPath,
-      title,
-      tags,
-      aliases,
-      content,
-      frontmatter,
-      mtime: stat.mtimeMs,
-      hash,
-      embeddingContext,
-      chunks: embeddedChunks.map(({ chunk, embedding }) => ({
-        text: chunk.text,
-        headingPath: chunk.headingChain.length > 0 ? chunk.headingChain.join(' > ') : null,
-        embedding,
-        ...(projection?.segments
-          ? mapContentRange(projection, chunk.charStart, chunk.charEnd)
-          : { charStart: chunk.charStart, charEnd: chunk.charEnd }),
-      })),
-    },
+    chunkPolicy,
+    frontmatterRaw: note.frontmatterRaw ?? '',
   };
+}
+
+export function publishDocument(
+  run: IndexRunContext,
+  prepared: Awaited<ReturnType<typeof preparePublication>>,
+): void {
+  assertIndexRun(run);
+  const { note, modelName, contentPolicySignature, chunkPolicy } = prepared;
+  commitIndexedNote(
+    run.lease,
+    note,
+    { modelName, contentPolicySignature, chunkPolicy },
+    resolvePreparedReferences(note, prepared.frontmatterRaw),
+  );
 }
 
 export function createPreparedReferenceResolver(rows: ReturnType<typeof readWikiCatalogRows>) {
   const wiki = createWikilinkResolver(rows);
   let paths: Set<string> | undefined;
-  return (
-    note: Pick<PreparedIndexNote, 'path' | 'content'>,
-    frontmatterRaw: string,
-  ): NoteReferences => {
-    const references = extractMarkdownReferences(note.content);
-    const links = wiki(frontmatterRaw + '\n' + note.content, note.path);
-    if (references.localDestinations.length === 0)
-      return { links, markdownLinks: [], urls: references.urls };
+  return (note: Pick<PreparedIndexNote, 'path' | 'targets'>): NoteReferences => {
+    const targets = note.targets;
+    if (!targets) throw new Error('Missing document reference targets');
+    const links = wiki(targets.wiki, note.path);
+    if (!targets.local.length) return { links, markdownLinks: [], urls: targets.urls };
     paths ??= new Set(rows.map((row) => row.path));
-    const markdownLinks = resolveMarkdownNoteLinks(
-      note.path,
-      references.localDestinations.map((link) => link.destination),
-      paths,
-    );
-    return { links, markdownLinks, urls: references.urls };
+    return {
+      links,
+      markdownLinks: resolveMarkdownNoteLinks(note.path, targets.local, paths),
+      urls: targets.urls,
+    };
   };
 }
 
@@ -545,23 +442,15 @@ function resolvePreparedReferences(
   note: PreparedIndexNote,
   frontmatterRaw: string,
 ): NoteReferences {
-  const text = frontmatterRaw + '\n' + note.content;
-  const wiki = parseWikilinks(text);
-  const references = extractMarkdownReferences(note.content);
-  // Ordinary plain notes must not scan the catalog as the vault grows.
-  if (wiki.length === 0) {
-    if (references.localDestinations.length === 0)
-      return { links: [], markdownLinks: [], urls: references.urls };
+  const targets = note.targets ?? markdownTargets(note.content, frontmatterRaw);
+  if (!targets.wiki.length) {
+    if (!targets.local.length) return { links: [], markdownLinks: [], urls: targets.urls };
     const paths = getExistingNotePathSet();
     paths.add(note.path);
     return {
       links: [],
-      markdownLinks: resolveMarkdownNoteLinks(
-        note.path,
-        references.localDestinations.map((link) => link.destination),
-        paths,
-      ),
-      urls: references.urls,
+      markdownLinks: resolveMarkdownNoteLinks(note.path, targets.local, paths),
+      urls: targets.urls,
     };
   }
   const rows = readWikiCatalogRows();
@@ -573,7 +462,7 @@ function resolvePreparedReferences(
   const index = rows.findIndex((row) => row.path === note.path);
   if (index < 0) rows.push(replacement);
   else rows[index] = replacement;
-  return createPreparedReferenceResolver(rows)(note, frontmatterRaw);
+  return createPreparedReferenceResolver(rows)({ ...note, targets });
 }
 
 export async function indexFile(
@@ -603,7 +492,7 @@ export async function indexFile(
         const removed = await retryIndexWrite(run, () =>
           withIndexMutation(run.lease, () => {
             try {
-              statSync(fullPath);
+              statNoteSource(config.vaultPath, fullPath);
               return false;
             } catch (error) {
               if (
@@ -623,7 +512,8 @@ export async function indexFile(
         throw new Error(`ENOENT: note no longer exists, ${prepared.path}`);
       }
       if (prepared.kind === 'unchanged') {
-        if (prepared.updateMtime) updateNoteMtime(run.lease, prepared.mtime, prepared.path);
+        if (prepared.updateMtime)
+          updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
         return 'skipped';
       }
       attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint);
@@ -633,7 +523,7 @@ export async function indexFile(
           // allowed another process or editor to replace/delete the source.
           let current: Stats;
           try {
-            current = statSync(fullPath);
+            current = statNoteSource(config.vaultPath, fullPath);
           } catch (error) {
             if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
               deleteNote(run.lease, prepared.note.path);
@@ -643,6 +533,7 @@ export async function indexFile(
           }
           if (
             current.mtimeMs !== prepared.fingerprint.mtimeMs ||
+            current.ctimeMs !== prepared.fingerprint.ctimeMs ||
             current.size !== prepared.fingerprint.size
           )
             return 'changed' as const;
@@ -654,16 +545,7 @@ export async function indexFile(
             deleteNote(run.lease, prepared.note.path, true);
             return 'skipped' as const;
           }
-          commitIndexedNote(
-            run.lease,
-            prepared.note,
-            {
-              modelName: prepared.modelName,
-              contentPolicySignature: prepared.contentPolicySignature,
-              chunkPolicy: prepared.chunkPolicy,
-            },
-            resolvePreparedReferences(prepared.note, prepared.frontmatterRaw),
-          );
+          publishDocument(run, prepared);
           return 'indexed' as const;
         }),
       );
@@ -737,7 +619,7 @@ export async function populateMissingLinks(run: IndexRunContext): Promise<void> 
 
 /**
  * One-time migration: populate resolved Markdown file links and external URLs
- * from stored note content for all notes indexed before this feature existed.
+ * from indexed target metadata for all notes indexed before this feature existed.
  */
 // eslint-disable-next-line @typescript-eslint/require-await
 export async function populateMissingMarkdownReferences(run: IndexRunContext): Promise<void> {
@@ -993,9 +875,9 @@ function fileFingerprint(fullPath: string, run: IndexRunContext): string {
 
 function sourceFingerprint(
   run: IndexRunContext,
-  stat: Pick<Stats, 'mtimeMs' | 'size'> | undefined,
+  stat: Pick<Stats, 'mtimeMs' | 'ctimeMs' | 'size'> | undefined,
 ): string {
-  const fingerprint = stat ? `${stat.mtimeMs}:${stat.size}` : 'missing';
+  const fingerprint = stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : 'missing';
   return `${activeModelName()}:${config.apiBaseUrl}:${contentPolicyForRun(run)}:${fingerprint}`;
 }
 
@@ -1455,10 +1337,9 @@ export function startWatcher(contextLength: number, run: IndexRunContext): Watch
 
 function createWikilinkResolver(
   rows?: ReturnType<typeof readWikiCatalogRows>,
-): (content: string, fromPath: string) => string[] {
+): (raw: string[], fromPath: string) => string[] {
   let resolve: ReturnType<typeof createWikiTargetResolver> | undefined;
-  return (content, fromPath) => {
-    const raw = parseWikilinks(content);
+  return (raw, fromPath) => {
     if (raw.length === 0) return [];
     resolve ??= createWikiTargetResolver(rows ?? readWikiCatalogRows());
     const links = new Set<string>();
@@ -1471,5 +1352,5 @@ function createWikilinkResolver(
 }
 
 export function resolveWikilinks(content: string, fromPath: string): string[] {
-  return createWikilinkResolver()(content, fromPath);
+  return createWikilinkResolver()(parseWikilinks(content), fromPath);
 }

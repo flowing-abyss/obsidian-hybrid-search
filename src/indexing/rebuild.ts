@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeNotePath } from '../content/text-normalization.js';
 import { activeModelName, getEmbeddingDim, primeEmbeddingDim } from '../inference/embedder.js';
@@ -16,6 +15,7 @@ import {
 } from '../storage/index-rebuild.js';
 import { bumpIndexVersion } from '../storage/index-state.js';
 import { createIgnorePolicy } from '../vault/ignore.js';
+import { statNoteSource } from '../vault/note-source.js';
 import { reportIndexProgress } from './index-owner.js';
 import { retryIndexWrite } from './index-write.js';
 import {
@@ -85,11 +85,16 @@ export async function rebuildIndex(
             const existing = prior.get(relative);
             let current;
             try {
-              current = statSync(file);
+              current = statNoteSource(config.vaultPath, file);
             } catch {
               return;
             }
-            if (existing && existing.mtime === current.mtimeMs && existing.size === current.size)
+            if (
+              existing &&
+              existing.mtime === current.mtimeMs &&
+              existing.note.sourceCtime === current.ctimeMs &&
+              existing.size === current.size
+            )
               return;
             const prepared = await prepareIndexFile(
               preparationRun,
@@ -129,12 +134,7 @@ export async function rebuildIndex(
       }));
       const resolveReferences = createPreparedReferenceResolver(catalog);
       for (const row of rows)
-        setRebuildReferences(
-          run.lease,
-          id,
-          row.note.path,
-          resolveReferences(row.note, row.frontmatterRaw),
-        );
+        setRebuildReferences(run.lease, id, row.note.path, resolveReferences(row.note));
       const published = await retryIndexWrite(run, () =>
         withIndexMutation(run.lease, () => {
           const finalFiles = scanVault(undefined, run);
@@ -146,8 +146,13 @@ export async function rebuildIndex(
               );
               const row = byPath.get(relative);
               try {
-                const stat = statSync(file);
-                return row && row.mtime === stat.mtimeMs && row.size === stat.size;
+                const stat = statNoteSource(config.vaultPath, file);
+                return (
+                  row &&
+                  row.mtime === stat.mtimeMs &&
+                  row.note.sourceCtime === stat.ctimeMs &&
+                  row.size === stat.size
+                );
               } catch (error) {
                 if (
                   error &&

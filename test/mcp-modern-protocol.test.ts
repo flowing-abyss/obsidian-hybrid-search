@@ -94,7 +94,7 @@ beforeEach(async () => {
       tags: [],
       content,
       mtime: statSync(filename).mtimeMs,
-      hash: createHash('md5').update(content).digest('hex'),
+      hash: createHash('sha256').update(content).digest('hex'),
       chunks: [{ text: content, embedding: new Float32Array([1, 0, 0, 0]) }],
     },
     { modelName: 'protocol-test' },

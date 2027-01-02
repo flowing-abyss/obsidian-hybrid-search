@@ -10,7 +10,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -994,6 +996,81 @@ it('fresh no-env .obsidian vault supports ordinary reindex and serve', async () 
     await handle.stop();
   }
 }, 30_000);
+
+async function copyVaultWithCommittedWal(): Promise<void> {
+  await seedVault(vaultA, 'model-A', endpointA, '', CLI);
+  const source = path.join(vaultA, DB_NAME);
+  const connection = new Database(source);
+  try {
+    connection.pragma('wal_checkpoint(TRUNCATE)');
+    const checkpoint = readFileSync(source);
+    writeFileSync(path.join(vaultA, 'recent.md'), '# Arrival\n\nWalcanary in the copied vault.\n');
+    const update = await runCli(
+      ['reindex', 'recent.md'],
+      vaultA,
+      childEnv({ OBSIDIAN_VAULT_PATH: vaultA }),
+    );
+    assert.equal(update.code, 0, update.stderr);
+    // The new document must exist only in the WAL at the time of the snapshot.
+    assert.ok(statSync(`${source}-wal`).size > 0);
+    assert.deepEqual(readFileSync(source), checkpoint);
+    await connection.backup(path.join(vaultB, DB_NAME));
+  } finally {
+    connection.close();
+  }
+  for (const file of ['keep.md', 'target.md', 'recent.md']) {
+    copyFileSync(path.join(vaultA, file), path.join(vaultB, file));
+  }
+}
+
+for (const original of ['present', 'gone']) {
+  for (const route of ['cwd', '--db']) {
+    it(`binds a copied canonical database to B with A ${original} via ${route}`, async () => {
+      await copyVaultWithCommittedWal();
+      const copy = path.join(vaultB, DB_NAME);
+      // An ordinary read-only client can inspect metadata without loading sqlite-vec.
+      const client = new Database(copy, { readonly: true });
+      try {
+        assert.equal(
+          client.prepare("SELECT value FROM settings WHERE key='vault_path'").pluck().get(),
+          vaultA,
+        );
+        assert.deepEqual(client.prepare('SELECT path FROM notes ORDER BY path').pluck().all(), [
+          'keep.md',
+          'recent.md',
+          'target.md',
+        ]);
+        assert.throws(() => client.prepare('SELECT * FROM vec_chunks LIMIT 1').get(), /vec0/);
+      } finally {
+        client.close();
+      }
+
+      writeFileSync(path.join(vaultA, 'keep.md'), 'Foreign content\n');
+      const old = original === 'gone' ? path.join(root, 'retired') : vaultA;
+      if (original === 'gone') renameSync(vaultA, old);
+      const before = snapshot(old);
+      const nested = path.join(vaultB, 'nested');
+      mkdirSync(nested);
+      const cwd = route === 'cwd' ? nested : root;
+      const flags = route === 'cwd' ? [] : ['--db', path.relative(cwd, copy)];
+      const cli = (...args: string[]) => runCli([...flags, ...args], cwd, childEnv({}));
+      const raw = await cli('read', 'keep.md', '--raw');
+      assert.equal(raw.code, 0, raw.stderr);
+      assert.equal(raw.stdout, BODY);
+      const search = await cli('search', 'Walcanary', '--mode', 'fulltext', '--json');
+      assert.equal(search.code, 0, search.stderr);
+      assert.equal((JSON.parse(search.stdout) as { path: string }[])[0]?.path, 'recent.md');
+
+      writeFileSync(path.join(vaultB, 'new.md'), '# Added\n\nOnly in the new vault.\n');
+      const update = await cli('reindex', 'new.md');
+      assert.equal(update.code, 0, update.stderr);
+      assert.equal((JSON.parse(update.stdout) as { indexed: number }).indexed, 1);
+      assert.equal(snapshot(vaultB).rows.notes?.length, 4);
+      assert.deepEqual(snapshot(old), before);
+      assert.equal(existsSync(vaultA), original === 'present');
+    }, 30_000);
+  }
+}
 
 it('no-env copy.db locator uses canonical A defaults despite B locator settings', async () => {
   const { beforeA, beforeB, beforeSearch } = await seedPair(LEGACY_CLI);

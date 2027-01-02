@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, it, vi } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 
 // LIVE end-to-end: REAL chokidar (NOT mocked) + REAL indexer against a REAL
 // temp vault. Only the network embedding boundary is stubbed. This is the
@@ -19,6 +20,7 @@ const vaultDir = mkdtempSync(path.join(tmpdir(), 'ohs-live-e2e-'));
 process.env.OBSIDIAN_VAULT_PATH = vaultDir;
 process.env.OBSIDIAN_INCLUDE_PATTERNS = 'keep/**,issue55/n*es/*.md';
 const osWatch = vi.spyOn(fs, 'watch');
+let startupWatches: typeof osWatch.mock.calls;
 syncBuiltinESMExports();
 
 const { closeDb, openDb, initVecTable, getDb } = await import('./helpers/owned-storage.js');
@@ -49,9 +51,9 @@ const indexedPaths = (): string[] =>
   (getDb().prepare('SELECT path FROM notes').all() as { path: string }[]).map((r) => r.path);
 const indexedContent = (rel: string): string | undefined =>
   (
-    getDb().prepare('SELECT content FROM notes WHERE path = ?').get(rel) as
-      { content: string } | undefined
-  )?.content;
+    getDb().prepare('SELECT content_hash FROM notes WHERE path = ?').get(rel) as
+      { content_hash: string } | undefined
+  )?.content_hash;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (pred: () => boolean, ms = 5000): Promise<boolean> => {
   const start = Date.now();
@@ -91,6 +93,8 @@ beforeAll(async () => {
   );
   watcher = startWatcher(512, true);
   await watcher.ready;
+  // Vitest clears spy history between beforeAll and the first test.
+  startupWatches = osWatch.mock.calls.slice();
 }, 30_000);
 
 afterAll(async () => {
@@ -105,11 +109,11 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
   it('watches a large tree without a native handle for every directory on macOS and Windows', async () => {
     if (process.platform === 'darwin' || process.platform === 'win32') {
       assert.ok(
-        osWatch.mock.calls.length <= 4,
-        `expected bounded OS watchers, got ${osWatch.mock.calls.length}`,
+        startupWatches.length <= 4,
+        `expected bounded OS watchers, got ${startupWatches.length}`,
       );
       assert.ok(
-        osWatch.mock.calls.some((call) => {
+        startupWatches.some((call) => {
           const options: unknown = call[1];
           return (
             typeof options === 'object' &&
@@ -157,9 +161,9 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
   it('EDIT: an existing note updates in the index', async () => {
     writeFileSync(abs('two.md'), '# Two edited with more body text here');
     const applied = await waitFor(() => {
-      const row = getDb().prepare('SELECT content FROM notes WHERE path = ?').get('two.md') as
-        { content: string } | undefined;
-      return !!row && row.content.includes('edited');
+      const row = getDb().prepare('SELECT content_hash FROM notes WHERE path = ?').get('two.md') as
+        { content_hash: string } | undefined;
+      return !!row && row.content_hash === digest('# Two edited with more body text here');
     });
     assert.ok(applied, 'edited content should be reflected in the index');
   });
@@ -196,9 +200,7 @@ describe('live watcher e2e (real chokidar + real indexer)', () => {
     assert.ok(await waitFor(() => indexedPaths().includes('atomic.md')));
     writeFileSync(abs('atomic.tmp'), '# Replacement content');
     renameSync(abs('atomic.tmp'), abs('atomic.md'));
-    assert.ok(
-      await waitFor(() => indexedContent('atomic.md')?.includes('Replacement content') ?? false),
-    );
+    assert.ok(await waitFor(() => indexedContent('atomic.md') === digest('# Replacement content')));
   });
 
   it('reconciles every note in a moved populated subtree', async () => {

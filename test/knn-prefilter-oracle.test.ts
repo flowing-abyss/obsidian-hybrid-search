@@ -26,7 +26,17 @@ vi.mock('../src/inference/embedder.js', () => ({
 // here — without this the whole file passes vacuously or dies on a dim mismatch.
 vi.resetModules();
 
-const { closeDb, getChunkEmbeddingsByPath } = await import('./helpers/owned-storage.js');
+const {
+  closeDb,
+  getChunkEmbeddingsByPath,
+  getDb,
+  upsertLinks,
+  upsertNote,
+  upsertSearchNote,
+  withTestIndexLease,
+} = await import('./helpers/owned-storage.js');
+const { createVectorReader } = await import('../src/storage/search-queries.js');
+const { buildFilterPredicate } = await import('../src/contracts/filter-predicate.js');
 const { search } = await import('../src/search/searcher.js');
 const { seedPushdownVault, NEEDLE_PATHS, SRC_PATH } = await import('./fixtures/pushdown-vault.js');
 
@@ -49,6 +59,24 @@ function bruteForceScore(query: Float32Array, target: Float32Array): number {
   return Math.max(0, 1 - squaredL2(query, target) / 2);
 }
 
+function addNote(name: string, tag: string, coordinates: number[]) {
+  upsertSearchNote({
+    path: name,
+    title: name,
+    tags: [tag],
+    frontmatter: {},
+    content: 'a'.repeat(coordinates.length),
+    mtime: 1,
+    hash: name,
+    chunks: coordinates.map((x, i) => ({
+      text: 'a',
+      charStart: i,
+      charEnd: i + 1,
+      embedding: new Float32Array([x, 0, 0, 1]),
+    })),
+  });
+}
+
 beforeAll(() => {
   seedPushdownVault();
 });
@@ -59,6 +87,94 @@ afterAll(() => {
 });
 
 describe('KNN pre-filter oracle', () => {
+  it('finds distinct documents past 4096 closer chunks while honoring tags and links', async () => {
+    const tag = 'skew';
+    const notePath = 'skew-source.md';
+    addNote(notePath, tag, [0]);
+    addNote('outside.md', 'other', [0]);
+    addNote('linked.md', tag, [0]);
+    upsertLinks(notePath, ['linked.md']);
+    addNote('long.md', tag, Array<number>(4097).fill(0.1));
+    addNote('far.md', tag, [0.4]);
+    addNote('second.md', tag, [0.5, 0.2]);
+    const query = getChunkEmbeddingsByPath(notePath)[0]!;
+    const expected = ['far.md', 'long.md', 'second.md']
+      .map((path) => ({
+        path,
+        score: Math.max(...getChunkEmbeddingsByPath(path).map((v) => bruteForceScore(query, v))),
+      }))
+      .sort((a, b) => b.score - a.score);
+    for (const limit of [2, 5000]) {
+      const actual = await search('', { notePath, tag, limit });
+      assert.deepEqual(
+        actual.map((r) => r.path),
+        expected.slice(0, limit).map((r) => r.path),
+      );
+      for (const [i, row] of actual.entries()) {
+        assert.ok(Math.abs(row.score - expected[i]!.score) < 1e-5);
+      }
+    }
+  });
+
+  it('uses the same chunk and document tie order with and without a full window', () => {
+    const tag = 'tied';
+    addNote('later.md', tag, [0.5, 0.25]);
+    addNote('earlier.md', tag, Array<number>(12).fill(0.25));
+    addNote('also.md', tag, [0.25]);
+    const query = new Float32Array([0, 0, 0, 1]);
+    for (const limit of [2, 4]) {
+      const rows = createVectorReader(
+        query,
+        'fixture-model',
+        limit,
+        buildFilterPredicate({ tag }),
+      )();
+      assert.deepEqual(
+        rows.map((row) => [row.path, row.chunk_index]),
+        [
+          ['earlier.md', 0],
+          ['also.md', 0],
+          ['later.md', 1],
+        ].slice(0, limit),
+      );
+    }
+  });
+
+  it('takes the best chunk across source batches and retains the first winner on ties', async () => {
+    const notePath = 'multi-source.md';
+    const tag = 'multi';
+    addNote(notePath, tag, [...Array<number>(64).fill(0), 1]);
+    addNote('first.md', tag, [0.125, 0.875]);
+    addNote('best.md', tag, [0.3, 0.95]);
+    const actual = await search('', { notePath, tag, limit: 2 });
+    assert.deepEqual(
+      actual.map((r) => r.path),
+      ['best.md', 'first.md'],
+    );
+    assert.ok(Math.abs(actual[0]!.score - (1 - 0.05 ** 2 / 2)) < 1e-5);
+    const rows = createVectorReader(
+      getChunkEmbeddingsByPath(notePath),
+      'fixture-model',
+      2,
+      buildFilterPredicate({ tag }),
+      notePath,
+    )();
+    assert.deepEqual(
+      rows.map((row) => [row.path, row.chunk_index]),
+      [
+        ['best.md', 1],
+        ['first.md', 0],
+      ],
+    );
+  });
+
+  it('does not silently mix embedding dimensions', () => {
+    assert.throws(
+      () => createVectorReader(new Float32Array(2), 'fixture-model', 2)(),
+      /dimension/i,
+    );
+  });
+
   // The premise the entire filter-pushdown refactor rests on: `vc.chunk_id IN (…)`
   // makes sqlite-vec take the k nearest WITHIN the restricted set, not the global k
   // nearest and then discard. Every other test verifies that indirectly, by asking
@@ -69,7 +185,7 @@ describe('KNN pre-filter oracle', () => {
 
     // Fixture notes are single-chunk, so one chunk per note is the whole note. If the
     // fixture ever grows a multi-chunk note this must become max-over-chunks, to match
-    // searchVector's ROW_NUMBER(PARTITION BY note_id) dedup.
+    // createVectorReader's per-document ranking.
     const expected = NEEDLE_PATHS.map((p) => ({
       path: p,
       score: bruteForceScore(queryVec, getChunkEmbeddingsByPath(p)[0]!),
@@ -132,5 +248,35 @@ describe('KNN pre-filter oracle', () => {
     );
     assert.ok(Math.abs(top.score - bruteForceScore(queryVec, targetVec)) < 1e-5);
     assert.ok(Math.abs(top.score - cosine) > 1e-3);
+  });
+  it('can return more than 4096 distinct documents in exact L2 order', () => {
+    const tag = 'many-docs';
+    const seed = getDb().transaction(() => {
+      for (let i = 4097; i > 0; i--) {
+        const path = `many/${i}.md`;
+        upsertNote({
+          path,
+          title: path,
+          tags: [tag],
+          frontmatter: {},
+          content: 'a',
+          mtime: 1,
+          hash: path,
+          chunks: [{ text: 'a', embedding: new Float32Array([i / 8192, 0, 0, 1]) }],
+        });
+      }
+    });
+    withTestIndexLease(() => seed());
+    const rows = createVectorReader(
+      new Float32Array([0, 0, 0, 1]),
+      'fixture-model',
+      5000,
+      buildFilterPredicate({ tag }),
+    )();
+    assert.equal(rows.length, 4097);
+    for (const [i, row] of rows.entries()) {
+      assert.equal(row.path, `many/${i + 1}.md`);
+      assert.equal(row.distance, (i + 1) / 8192);
+    }
   });
 });

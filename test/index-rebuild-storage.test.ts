@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeEach, it } from 'vitest';
 import type { PreparedIndexNote } from '../src/storage/db.js';
+import { digest } from '../src/storage/document-text.js';
 const vault = mkdtempSync(path.join(tmpdir(), 'ohs-stage-'));
 process.env.OBSIDIAN_VAULT_PATH = vault;
 const db = await import('../src/storage/db.js');
@@ -130,7 +131,7 @@ it('preserves discontiguous source spans through staging and atomic publication'
     JSON.parse(db.getDb().prepare('SELECT source_spans FROM chunks').pluck().get() as string),
     [[0, 3], ' ', [10, 13]],
   );
-  assert.equal(db.getNoteByPath('filtered.md')?.content, 'one two');
+  assert.equal(db.getNoteByPath('filtered.md')?.content_hash, digest('one two'));
 });
 
 it('rejects malformed spans before replacing valid active chunks', () => {
@@ -142,8 +143,8 @@ it('rejects malformed spans before replacing valid active chunks', () => {
     /source spans/i,
   );
   assert.equal(db.getDbVersion(), before);
-  assert.equal(db.getNoteByPath('old.md')?.content, 'old.md');
-  assert.equal(db.getDb().prepare('SELECT text FROM chunks').pluck().get(), 'old.md');
+  assert.equal(db.getNoteByPath('old.md')?.content_hash, digest('old.md'));
+  assert.deepEqual(db.getDb().prepare('SELECT start,end FROM chunks').get(), { start: 0, end: 6 });
 });
 
 it('publishes legitimate separator-only spans but rejects malformed staged spans', () => {
@@ -183,8 +184,8 @@ it('publishes legitimate separator-only spans but rejects malformed staged spans
   }
   stage.publishRebuild(lease, rebuild);
   assert.deepEqual(
-    db.getDb().prepare('SELECT text,char_start,char_end,source_spans FROM chunks').get(),
-    { text: ' ', char_start: 1, char_end: 11, source_spans: '[" "]' },
+    db.getDb().prepare('SELECT start,end,char_start,char_end,source_spans FROM chunks').get(),
+    { start: 0, end: 1, char_start: 1, char_end: 11, source_spans: '[" "]' },
   );
 });
 
@@ -228,5 +229,31 @@ it('publishes the policy with its snapshot and fences incompatible ordinary writ
       ),
     /content policy/i,
   );
-  assert.equal(db.getNoteByPath('new.md')?.content, 'new.md');
+  assert.equal(db.getNoteByPath('new.md')?.content_hash, digest('new.md'));
+});
+
+it('keeps abandoned staging out of main and releases it on connection close', () => {
+  const id = stage.beginRebuild(lease, {
+    modelName: 'next',
+    embeddingDim: 3,
+    metadata: { vaultPath: vault, apiBaseUrl: '', apiModel: '' },
+  });
+  stage.stageRebuildNote(lease, id, note('ephemeral.md'), '', { mtimeMs: 1, size: 6 }, 'none');
+  const persisted = () =>
+    db
+      .getDb()
+      .prepare("SELECT name FROM main.sqlite_schema WHERE name LIKE 'index_rebuild%'")
+      .all();
+  assert.equal(stage.readRebuildNotes(id).length, 1);
+  assert.ok(!('content' in stage.readRebuildNotes(id)[0]!.note));
+  assert.deepEqual(persisted(), []);
+  db.releaseIndexLease(lease);
+  db.closeDb();
+  db.openDb();
+  assert.ok(db.getNoteByPath('old.md'));
+  assert.deepEqual(persisted(), []);
+  assert.equal(
+    db.getDb().prepare("SELECT name FROM sqlite_temp_schema WHERE name='index_rebuild'").get(),
+    undefined,
+  );
 });

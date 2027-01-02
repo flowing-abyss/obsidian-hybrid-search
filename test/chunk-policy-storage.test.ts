@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, it, vi } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 
 const vault = mkdtempSync(path.join(tmpdir(), 'ohs-chunk-policy-'));
 process.env.OBSIDIAN_VAULT_PATH = vault;
@@ -54,7 +55,7 @@ it('does not invent a chunk policy for existing notes without provenance', () =>
     /chunk.*unknown.*reindex.*--force/i,
   );
   assert.equal(db.getStoredChunkPolicy(), null);
-  assert.equal(db.getNoteByPath(note.path)?.content, note.content);
+  assert.equal(db.getNoteByPath(note.path)?.content_hash, digest(note.content));
   assert.equal(db.getDbVersion(), version);
 });
 
@@ -105,7 +106,7 @@ it('rejects a prepared write with a different chunk policy without altering the 
       ),
     /chunk.*mismatch/i,
   );
-  assert.equal(db.getNoteByPath(note.path)?.content, note.content);
+  assert.equal(db.getNoteByPath(note.path)?.content_hash, digest(note.content));
   assert.equal(db.getDbVersion(), version);
 });
 
@@ -129,11 +130,11 @@ it('publishes a replacement policy with the rows and rolls it back on failed pub
   );
   assert.throws(() => db.replaceActiveIndex(lease, target, rows), /fixture failed publication/);
   assert.deepEqual(db.getStoredChunkPolicy(), initial);
-  assert.equal(db.getNoteByPath(note.path)?.content, note.content);
+  assert.equal(db.getNoteByPath(note.path)?.content_hash, digest(note.content));
   db.getDb().exec('DROP TRIGGER reject_replacement');
   db.replaceActiveIndex(lease, target, rows);
   assert.deepEqual(db.getStoredChunkPolicy(), larger);
-  assert.equal(db.getNoteByPath(note.path)?.content, 'Replacement');
+  assert.equal(db.getNoteByPath(note.path)?.content_hash, digest('Replacement'));
 });
 
 it('clears outdated chunk provenance if a legacy caller replaces the index without it', () => {

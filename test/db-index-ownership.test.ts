@@ -150,7 +150,11 @@ it('repairs only confirmed orphan vectors and persists missing-vector work', () 
     { modelName: 'model-A' },
     { links: [], markdownLinks: [], urls: [] },
   );
-  assert.deepEqual(dbModule.getNoteMeta(note.path), { mtime: 1, hash: 'original' });
+  assert.deepEqual(dbModule.getNoteMeta(note.path), {
+    mtime: 1,
+    hash: 'original',
+    source_ctime: null,
+  });
 });
 
 it('keeps complete repair work across mixed notes without changing surviving index data', () => {

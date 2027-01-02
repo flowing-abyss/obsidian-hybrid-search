@@ -154,14 +154,45 @@ describe('selected vault routing', () => {
     assert.equal(config.dbPath, path.join(alias, dbName));
   });
 
-  it('selects the stored vault from an ancestor locator when env is absent', () => {
-    writeLocator(path.join(b, dbName), { vault_path: b });
+  it('selects the ancestor containing a copied canonical database', () => {
+    writeLocator(path.join(b, dbName), { vault_path: a });
     const nested = path.join(b, 'nested', 'child');
     mkdirSync(nested, { recursive: true });
     vi.spyOn(process, 'cwd').mockReturnValue(nested);
     discoverConfig();
     assert.equal(process.env.OBSIDIAN_VAULT_PATH, b);
     assertNoDefaults();
+  });
+
+  it('uses the parent directory of a copied canonical --db without importing defaults', () => {
+    writeLocator(path.join(a, dbName), { vault_path: b, api_model: 'stored' });
+    discoverConfig(path.join(a, dbName));
+    assert.equal(process.env.OBSIDIAN_VAULT_PATH, a);
+    assertNoDefaults();
+  });
+
+  it('does not create a target for a missing canonical --db', () => {
+    discoverConfig(path.join(a, dbName));
+    assert.equal(process.env.OBSIDIAN_VAULT_PATH, undefined);
+    assert.equal(existsSync(path.join(a, dbName)), false);
+  });
+
+  it('distinguishes a case alias of the canonical database from a separate locator', () => {
+    writeLocator(path.join(b, dbName), { vault_path: a });
+    const upper = path.join(b, dbName.toUpperCase());
+    const isAlias = existsSync(upper);
+    if (!isAlias) writeLocator(upper, { vault_path: a });
+    discoverConfig(upper);
+    assert.equal(process.env.OBSIDIAN_VAULT_PATH, isAlias ? b : a);
+  });
+
+  it('rejects a canonical database symlink pointing into another vault', () => {
+    writeLocator(path.join(a, dbName), { vault_path: a });
+    symlinkSync(path.join(a, dbName), path.join(b, dbName), 'file');
+    assert.throws(() => discoverConfig(), /symbolic link/i);
+    assert.equal(process.env.OBSIDIAN_VAULT_PATH, undefined);
+    vi.stubEnv('OBSIDIAN_VAULT_PATH', b);
+    assert.throws(() => openDb({ rebuild: true }), /symbolic link/i);
   });
 
   it('selects a fresh ancestor .obsidian vault without creating a DB', () => {

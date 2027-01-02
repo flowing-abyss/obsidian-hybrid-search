@@ -4,6 +4,7 @@ import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it, vi } from 'vitest';
+import { digest } from '../src/storage/document-text.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 
 const previousEnv = { ...process.env };
@@ -218,9 +219,9 @@ for (const linked of [false, true]) {
       await waitFor(() => {
         const row = db
           .getDb()
-          .prepare("SELECT content FROM notes WHERE path = 'retained.md'")
-          .get() as { content: string };
-        return row.content.includes('Edited');
+          .prepare("SELECT content_hash FROM notes WHERE path = 'retained.md'")
+          .get() as { content_hash: string };
+        return row.content_hash === digest('# Retained\nEdited while Git ignores are disabled');
       });
       assert.ok(indexedPaths().includes('duplicate/copy.md'));
       assert.equal(vi.mocked(embedder.embedDetailed).mock.calls.length, 1);
