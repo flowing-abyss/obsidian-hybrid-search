@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import {
   buildMatchText,
@@ -58,6 +59,7 @@ import {
   readWikiContextNotes,
 } from '../storage/search-queries.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
+import { lexicalQuery } from './lexical-query.js';
 import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
 
 interface NoteReadResult {
@@ -246,20 +248,6 @@ function getParsedTags(result: RawResult): string[] {
   return result.parsedTags;
 }
 
-function sanitizeFtsQuery(query: string): string {
-  return query
-    .replace(/["*^()]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function toFtsQuery(query: string, operator: 'AND' | 'OR' = 'AND'): string {
-  const clean = sanitizeFtsQuery(query);
-  const words = clean.split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '""';
-  return words.map((w) => `"${w}"*`).join(` ${operator} `);
-}
-
 // Sentinel markers bracketing the actual FTS match inside snippet() output. A snippet
 // window spans several sentences, so the true match isn't necessarily on its first
 // line — these let buildMatchTextFromMarkedSnippet find the right one. Stripped from
@@ -267,13 +255,31 @@ function toFtsQuery(query: string, operator: 'AND' | 'OR' = 'AND'): string {
 const SNIPPET_MARK_START = '';
 const SNIPPET_MARK_END = '';
 
+// A fallback is useful for this response, but must not hide a recovered
+// provider on the next keystroke. Reformulations share their request only.
+const request = new AsyncLocalStorage<{ degraded: boolean }>();
+function reportFallback(message: string) {
+  const state = request.getStore();
+  if (state) state.degraded = true;
+  process.stderr.write(message + '\n');
+}
+
+function snippetHeading(heading: string | null | undefined, text: string) {
+  if (!heading) return '';
+  // FTS can start its window on the heading itself. Keep the selected
+  // window untouched so offsets and the actual match stay aligned.
+  const body = text.startsWith('...') ? text.slice(3) : text;
+  if (body.startsWith(heading + '\n')) return '';
+  return heading + '\n';
+}
+
 export function searchBm25(
   query: string,
   limit: number,
   snippetLength = 300,
   buildAnchors = false,
   predicate?: FilterPredicate,
-  defer = false,
+  defer: boolean | 'hybrid' = false,
 ): RawResult[] {
   const readRows = prepareBm25Rows(
     limit,
@@ -289,7 +295,7 @@ export function searchBm25(
     // relevant documents whenever a single query word (e.g. "between", "organize")
     // was absent from the document—even if that document was the best conceptual
     // match for every other term in the query.
-    const rows = readRows(toFtsQuery(query, 'OR'));
+    const rows = readRows(lexicalQuery(query, defer === 'hybrid'));
 
     const results: RawResult[] = rows.map((row) => {
       const score = Math.abs(row.rank) / (1 + Math.abs(row.rank));
@@ -316,7 +322,7 @@ export function searchBm25(
               ? snippetChunk(row.path, offset >= 0 ? offset : snippet.search(/\S/))
               : undefined;
           if (!keepVector) {
-            const heading = snippetLength && data?.headingPath ? data.headingPath + '\n' : '';
+            const heading = snippetLength ? snippetHeading(data?.headingPath, clean) : '';
             result.snippet = heading + clean;
             // Keep the full original input for the reranker. The display cap is
             // applied only after ranking and must not hide a late match.
@@ -350,6 +356,7 @@ export function searchBm25(
     }
     return results;
   } catch {
+    reportFallback('Full-text search failed. Check the FTS index and retry.');
     return [];
   }
 }
@@ -437,6 +444,7 @@ export function searchFuzzyTitle(
   query: string,
   limit: number,
   predicate?: FilterPredicate,
+  compact = false,
 ): RawResult[] {
   // Exact alias match first — handles short aliases (< 3 chars) and Cyrillic that
   // the trigram FTS can't tokenize, ensuring they always surface in title/hybrid mode.
@@ -445,7 +453,12 @@ export function searchFuzzyTitle(
   const aliasExact = searchByAliasExact(query, limit, predicate);
   const aliasExactPaths = new Set(aliasExact.map((r) => r.path));
 
-  const readRows = createFuzzyTitleReader(buildTrigramOrQuery(query), limit, predicate);
+  // A long OR of overlapping trigrams retrieves even incidental matches
+  // on spaces and common suffixes. Still search the entire name as a
+  // contiguous phrase, and keep the independent exact alias lookup.
+  const expression =
+    compact && query.length > 32 ? `"${query.replaceAll('"', '""')}"` : buildTrigramOrQuery(query);
+  const readRows = createFuzzyTitleReader(expression, limit, predicate);
 
   try {
     const ftsRows = readRows();
@@ -479,6 +492,7 @@ export function searchFuzzyTitle(
     // Alias exact matches at the front, trigram results appended (deduped)
     return [...aliasExact, ...trigramResults].slice(0, limit);
   } catch {
+    reportFallback('Title search failed. Returning exact aliases only.');
     return [...aliasExact];
   }
 }
@@ -491,11 +505,11 @@ async function embedQuery(text: string): Promise<Float32Array | null> {
     try {
       const [emb] = await embed([text], 'query');
       if (emb) return emb;
-      // null = embedding failed (already retried internally)
-      return null;
     } catch {
-      return null;
+      // Provider exceptions may contain credentials or the original query.
     }
+    reportFallback('Query embedding failed. Check the embedding model and retry.');
+    return null;
   });
 }
 
@@ -614,8 +628,8 @@ function searchVector(
       if (error instanceof EmbeddingModelMismatchError) throw error;
       // Never swallow silently: an empty vector result is indistinguishable from
       // "no semantic matches", which hid the k-ceiling bug above for a long time.
-      process.stderr.write(
-        `Vector search failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      reportFallback(
+        `Vector search failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       return [];
     }
@@ -666,6 +680,50 @@ function rrfFusion(lists: RawResult[][], k = 60, weights?: number[]): RawResult[
       ...result,
       score: Math.min(1, rrfScore / maxPossibleScore),
     }));
+}
+
+// Calibrate against the same window even when a client asks for more hits.
+// A wide cosine range favors the semantic leaders. Bound the adjustment
+// because different providers can have different similarity scales.
+function lexicalWeight(vectors: RawResult[]) {
+  if (vectors.length < 20) return 0.6;
+  const spread = vectors[0]!.score - vectors[19]!.score;
+  return Math.max(0.25, Math.min(0.6, 1 - 8 * spread));
+}
+
+function fuseHybrid(
+  query: string,
+  vectors: RawResult[],
+  lexical: RawResult[],
+  titles: RawResult[],
+  compact: boolean,
+) {
+  const name = query.trim().normalize('NFD').toLowerCase();
+  const exact = new Map<string, RawResult>();
+  const partial = [];
+  for (const candidate of titles) {
+    if (candidate.scores.fuzzy_title === 1) exact.set(candidate.path, candidate);
+    else partial.push(candidate);
+  }
+  // The cross-encoder blend was calibrated on broad pools and a flatter
+  // score distribution. Keep it for reranking and for lexical fallback.
+  if (!compact)
+    return rrfFusion([vectors, lexical, [...exact.values()], partial], 60, [1.5, 1.5, 2, 0.25]);
+
+  // The trigram index cannot see two-character names. Check the retrieved
+  // identities as well, without scanning the catalog or bypassing filters.
+  for (const candidate of [...lexical, ...vectors, ...partial]) {
+    if (name && candidate.title.normalize('NFD').toLowerCase() === name) {
+      exact.set(candidate.path, { ...candidate, scores: { fuzzy_title: 1 } });
+    }
+  }
+  // With k=60, incidental trigram agreement can overturn a joint #1.
+  // Steeper decay keeps both top ranks meaningful in a 20-document pool.
+  return rrfFusion(
+    [vectors, lexical, [...exact.values()], partial.filter((r) => !exact.has(r.path))],
+    2,
+    [1, lexicalWeight(vectors), 2, 0.15],
+  );
 }
 
 // ─── Graph traversal ─────────────────────────────────────
@@ -1013,7 +1071,7 @@ function detached(value: string) {
 
 function cacheResults(key: string, results: SearchResult[]) {
   const sources = readDependencies();
-  if (!sources) return;
+  if (!sources || request.getStore()?.degraded) return;
   for (const result of results) {
     if (result.snippet) result.snippet = detached(result.snippet);
   }
@@ -1044,7 +1102,9 @@ export async function search(input: string, options: SearchOptions = {}): Promis
   for (let attempt = 0; attempt < 2; attempt++) {
     const version = getDbVersion();
     const generation = getIndexVersion();
-    const results = await withDocumentReads(() => runSearch(input, options));
+    const results = await request.run({ degraded: false }, () =>
+      withDocumentReads(() => runSearch(input, options)),
+    );
     if (getDbVersion() === version && generation === getIndexVersion()) return results;
   }
   throw new Error('The index changed repeatedly during search. Retry the query.');
@@ -1206,7 +1266,7 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
           mode,
           candidateLimit,
           snippetLength,
-          false,
+          options.rerank ? 'defer' : false,
           options.anchors ?? false,
           predicate,
         ),
@@ -1398,8 +1458,8 @@ async function applyRerank(
     blended.sort((a, b) => b.score - a.score);
     return blended.map(({ c, score }) => ({ ...c, score }));
   } catch (err) {
-    process.stderr.write(
-      `Reranking failed: ${err instanceof Error ? err.message : String(err)}. Returning original order.\n`,
+    reportFallback(
+      `Reranking failed: ${err instanceof Error ? err.message : String(err)}. Returning original order.`,
     );
     return results;
   }
@@ -1410,11 +1470,11 @@ async function searchByQuery(
   mode: string,
   limit: number,
   snippetLength: number,
-  rerank = false,
+  rerank: boolean | 'defer' = false,
   buildAnchors = false,
   predicate?: FilterPredicate,
 ): Promise<RawResult[]> {
-  if (rerank && mode !== 'hybrid') {
+  if (rerank === true && mode !== 'hybrid') {
     process.stderr.write('Reranking is only supported in hybrid mode. Ignoring --rerank.\n');
     rerank = false;
   }
@@ -1453,7 +1513,7 @@ async function searchByQuery(
   //
   // Use a minimum candidate pool for sub-queries so RRF has enough signal to rank
   // correctly even when limit=1. Without this, each sub-query returns only its own
-  // #1 result and the BM25 winner (weight=2.0) always beats the true hybrid winner.
+  // #1 result and a strong consensus candidate can disappear altogether.
   // The caller (search()) already slices to `limit` after filtering.
   const candidateLimit = Math.max(limit, 20);
   const modelName = activeModelName();
@@ -1464,31 +1524,24 @@ async function searchByQuery(
     if (f32) vectorResults = searchVector(f32, modelName, candidateLimit, predicate);
   } catch (error) {
     if (!(error instanceof EmbeddingModelMismatchError)) throw error;
-    process.stderr.write(`Vector search failed: ${error.message}\n`);
+    reportFallback(`Vector search failed: ${error.message}`);
   }
-  const [bm25Results, fuzzyResults] = await Promise.all([
-    Promise.resolve(
-      measureSearchStageSync('bm25', () =>
-        searchBm25(query, candidateLimit, snippetLength, buildAnchors, predicate, true),
-      ),
+  const compact = !rerank && vectorResults.length > 0;
+  const bm25Results = measureSearchStageSync('bm25', () =>
+    searchBm25(
+      query,
+      candidateLimit,
+      snippetLength,
+      buildAnchors,
+      predicate,
+      compact ? 'hybrid' : true,
     ),
-    Promise.resolve(
-      measureSearchStageSync('fuzzyTitle', () =>
-        searchFuzzyTitle(query, candidateLimit, predicate),
-      ),
-    ),
-  ]);
-
-  // Exact alias matches (fuzzy_title=1.0) are canonical identity signals — treated like BM25.
-  // Partial fuzzy matches (trigram overlap < 1.0) remain at low weight to avoid false positives.
-  const exactAliasResults = fuzzyResults.filter((r) => r.scores.fuzzy_title === 1.0);
-  const partialFuzzyResults = fuzzyResults.filter((r) => r.scores.fuzzy_title !== 1.0);
+  );
+  const fuzzyResults = measureSearchStageSync('fuzzyTitle', () =>
+    searchFuzzyTitle(query, candidateLimit, predicate, compact),
+  );
   let results = measureSearchStageSync('rrfFusion', () =>
-    rrfFusion(
-      [vectorResults, bm25Results, exactAliasResults, partialFuzzyResults],
-      60,
-      [1.5, 1.5, 2.0, 0.25],
-    ),
+    fuseHybrid(query, vectorResults, bm25Results, fuzzyResults, compact),
   );
 
   // Populate scores.hybrid for hybrid mode — always, regardless of rerank flag
@@ -1496,7 +1549,7 @@ async function searchByQuery(
     r.scores.hybrid = r.score;
   }
 
-  if (rerank) {
+  if (rerank === true) {
     results = await measureSearchStage('rerank', () => applyRerank(results, query, candidateLimit));
   }
 
