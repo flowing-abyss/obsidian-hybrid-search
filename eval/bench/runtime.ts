@@ -121,3 +121,7 @@ export function parseCatalog(dataset: string) {
   assert(files.every((doc) => /^d-[0-9a-f]{64}\.md$/.test(doc.path)));
   return catalog;
 }
+
+export function queryFile(split: string): 'golden-set.json' | 'control.json' {
+  return split === 'control' ? 'control.json' : 'golden-set.json';
+}
