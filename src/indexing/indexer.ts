@@ -512,6 +512,16 @@ function resolvePreparedReferences(
   return createPreparedReferenceResolver(rows)({ ...note, targets });
 }
 
+function confirmUnchanged(
+  run: IndexRunContext,
+  prepared: Extract<PreparedFile, { kind: 'unchanged' }>,
+) {
+  if (prepared.updateMtime)
+    updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
+  if (isPdf(prepared.path) && hasIndexFailure(prepared.path, 'index'))
+    clearIndexFailures(run.lease, prepared.path, 'index');
+}
+
 export async function indexFile(
   run: IndexRunContext,
   fullPath: string,
@@ -566,8 +576,7 @@ export async function indexFile(
         throw new Error(`ENOENT: note no longer exists, ${prepared.path}`);
       }
       if (prepared.kind === 'unchanged') {
-        if (prepared.updateMtime)
-          updateNoteMtime(run.lease, prepared.mtime, prepared.path, prepared.ctime);
+        confirmUnchanged(run, prepared);
         return 'skipped';
       }
       attemptedFingerprint = sourceFingerprint(run, prepared.fingerprint, fullPath);

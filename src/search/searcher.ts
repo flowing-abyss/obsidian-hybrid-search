@@ -1247,7 +1247,8 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
       related = related.filter((result) => allowedPaths.has(result.path));
     }
     const fallbackSnippets = getSnippetFallbacks(
-      related.filter((r) => !r.snippet).map((r) => r.path),
+      // Only a verified PDF page may supply a PDF excerpt. Keep link context from the referring note.
+      related.filter((r) => !r.snippet && !isPdf(r.path)).map((r) => r.path),
       snippetLength,
     );
     // A longer excerpt from the destination would hide the actual source link.
@@ -1459,6 +1460,25 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
     }
   }
 
+  // Another PDF or the reranker can take long enough for an earlier
+  // source to change before the watcher publishes its next generation.
+  const sources = readDependencies();
+  if (sources?.size) {
+    const reader = createNoteSourceReader(config.vaultPath);
+    for (const result of final) {
+      if (!result.page) continue;
+      const fingerprint = sources.get(result.path);
+      try {
+        if (fingerprint && reader.fingerprint(result.path) === fingerprint) continue;
+      } catch {
+        // A removed directory or unsafe replacement also invalidates the page.
+      }
+      sources.set(result.path, '');
+      delete result.page;
+      delete result.pages;
+      result.snippet = '';
+    }
+  }
   cacheResults(key, final);
   return final;
 }
@@ -1471,7 +1491,9 @@ async function runSearch(input: string, options: SearchOptions): Promise<SearchR
 function fetchMissingChunkTexts(candidates: RawResult[]): void {
   const missingPaths = Array.from(
     new Set(
-      candidates.filter((candidate) => !candidate.chunkText).map((candidate) => candidate.path),
+      candidates
+        .filter((candidate) => !candidate.chunkText && !isPdf(candidate.path))
+        .map((candidate) => candidate.path),
     ),
   );
   if (missingPaths.length === 0) return;

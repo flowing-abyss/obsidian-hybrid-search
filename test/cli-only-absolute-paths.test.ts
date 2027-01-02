@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,20 @@ beforeAll(async () => {
   openDb();
   try {
     initVecTable(4);
+    const file = 'Café.pdf';
+    writeFileSync(
+      path.join(FIXTURE_VAULT, file),
+      (await import('./helpers/pdf.js')).makePdf('Orchard'),
+    );
+    upsertNote({
+      path: file.normalize('NFD'),
+      title: 'Orchard',
+      tags: [],
+      content: 'Orchard',
+      mtime: 1,
+      hash: 'pdf-path-fixture',
+      chunks: [],
+    });
     upsertNote({
       path: 'notes/Zettelkasten.md',
       title: 'Zettelkasten',
@@ -72,6 +86,16 @@ describe('--only-absolute-paths flag', () => {
     for (const line of lines) {
       assert.ok(!path.isAbsolute(line), `expected relative path, got: ${line}`);
     }
+  });
+
+  it('prints a usable absolute path for NFC files with NFD identities', () => {
+    const { stdout, status } = runCli(
+      ['search', 'orchard', '--only-absolute-paths', '--mode', 'fulltext'],
+      { OBSIDIAN_VAULT_PATH: FIXTURE_VAULT },
+    );
+    assert.equal(status, 0);
+    assert.ok(existsSync(stdout.trim()));
+    assert.equal(path.basename(stdout.trim()).normalize('NFC'), 'Café.pdf');
   });
 
   it('outputs absolute paths prefixed with vault root', () => {

@@ -25,7 +25,7 @@ import {
   getStoredEmbeddingDim,
   getStoredModel,
 } from '../storage/db.js';
-import { statNoteSource } from '../vault/note-source.js';
+import { createNoteSourceReader, statNoteSource } from '../vault/note-source.js';
 import { discoverConfig } from '../vault/vault-config.js';
 import {
   formatSnippetForTable,
@@ -581,8 +581,9 @@ program
     }
 
     if (opts.onlyAbsolutePaths) {
+      const reader = createNoteSourceReader(config.vaultPath);
       for (const r of results) {
-        console.log(path.join(config.vaultPath, r.path));
+        console.log(reader.physicalPath(r.path) ?? path.join(config.vaultPath, r.path));
       }
       return;
     }

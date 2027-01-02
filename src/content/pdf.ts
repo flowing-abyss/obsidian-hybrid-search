@@ -76,13 +76,18 @@ async function recognize({ raster, width, height }: Raster, signal: AbortSignal)
       );
     }
     child.once('error', failed);
+    // Language loading can fail while a large raster is still in the pipe.
+    // Wait for stderr to drain before classifying a premature close.
+    let pipeError: Error | undefined;
+    child.stdin.once('error', (error) => {
+      pipeError = error;
+    });
     child.once('close', (code) => {
       if (/Error opening data file|Failed loading language/i.test(diagnostic))
         failed({ code: 'ENOENT' });
-      else if (code === 0) resolve(text);
-      else failed();
+      else if (code === 0 && !pipeError) resolve(text);
+      else failed(pipeError);
     });
-    child.stdin.once('error', failed);
     child.stdin.write(`P5\n${width} ${height}\n255\n`);
     child.stdin.end(raster);
   });

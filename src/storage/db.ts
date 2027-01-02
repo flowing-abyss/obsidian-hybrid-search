@@ -924,11 +924,13 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
   const inputFileName = normalized.split('/').pop() ?? normalized;
   const basename = inputFileName.endsWith('.md') ? inputFileName.slice(0, -3) : inputFileName;
   if (!basename) return undefined;
-  const file = /\.pdf$/i.test(inputFileName) ? inputFileName : basename + '.md';
+  const pdf = /\.pdf$/i.test(inputFileName);
+  if (pdf && normalized !== inputFileName) return undefined;
+  const file = pdf ? inputFileName : basename + '.md';
 
   const rows = db
-    .prepare('SELECT path FROM notes WHERE path = ? OR path LIKE ? ORDER BY path')
-    .all(file, '%/' + file) as { path: string }[];
+    .prepare("SELECT path FROM notes WHERE path = ? OR path LIKE ? ESCAPE '!' ORDER BY path")
+    .all(file, '%/' + file.replace(/[!%_]/g, '!$&')) as { path: string }[];
 
   if (rows.length === 0) return undefined;
   if (rows.length === 1) return { type: 'resolved', path: rows[0]!.path };
@@ -2045,7 +2047,15 @@ export function recordIndexFailure(
   });
 }
 
-export function hasIndexFailure(notePath: string, operation: string, fingerprint: string): boolean {
+export function hasIndexFailure(
+  notePath: string,
+  operation: string,
+  fingerprint?: string,
+): boolean {
+  if (fingerprint === undefined)
+    return !!getDb()
+      .prepare('SELECT 1 FROM index_failures WHERE path=? AND operation=?')
+      .get(notePath, operation);
   return !!getDb()
     .prepare('SELECT 1 FROM index_failures WHERE path=? AND operation=? AND fingerprint=?')
     .get(notePath, operation, fingerprint);

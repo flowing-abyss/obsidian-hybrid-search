@@ -43,6 +43,7 @@ export interface PageRow {
   start: number;
   end: number;
   ocr: number;
+  unreadable: number;
   parts: string | null;
   source: string;
   excerpt: string;

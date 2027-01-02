@@ -95,6 +95,10 @@ export async function readPdf(path: string, page: number) {
     throw new Error(`No indexed PDF page ${page} for ${path}. Check the page and run ohs reindex.`);
   const text = await readPage(path, row, true);
   if (text === undefined) throw new Error(`PDF changed or unavailable: ${path}. Run ohs reindex.`);
+  if (row.unreadable && !text.trim())
+    throw new Error(
+      `No readable text on PDF page ${page} of ${path}. Check local OCR and reindex the file with --force.`,
+    );
   return text;
 }
 

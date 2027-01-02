@@ -860,3 +860,141 @@ it('keeps the page with a verbatim match and the separate semantic page as an al
     rmSync(file);
   }
 });
+
+it('does not preview an obsolete PDF excerpt in the link graph', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'Missing.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('Obsolete source excerpt. '.repeat(8)));
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+  });
+  rmSync(file);
+  const [source] = await search('Missing.pdf', { related: true, snippetLength: 12 });
+  assert.equal(source?.snippet, '');
+});
+
+it('withdraws a PDF page and excerpt if its file changes while reranking', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { reranker } = await import('../src/inference/reranker.js');
+  const file = path.join(vault, 'Obsolete.pdf');
+  const other = path.join(vault, 'Another.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('Old solstice passage.', 'solstice timetable'));
+  writeFileSync(other, makePdf('Another solstice passage.'));
+  await storage.withTestIndexRun(async (run) => {
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    assert.equal(await indexFile(run, other, 512), 'indexed');
+  });
+  const query = vi.spyOn(model, 'embed').mockResolvedValue([new Float32Array([1, 0, 0, 0])]);
+  const score = vi.spyOn(reranker, 'scoreAll').mockImplementationOnce(() => {
+    writeFileSync(file, makePdf('Updated schedule.'));
+    return Promise.resolve([1, 0]);
+  });
+  try {
+    const results = await search('solstice', { rerank: true, anchors: true });
+    assert.equal(score.mock.calls.length, 1);
+    const stale = results.find((r) => r.path === 'Obsolete.pdf');
+    assert.equal(stale?.snippet, '');
+    assert.equal(stale.page, undefined);
+    assert.equal(stale.pages, undefined);
+    assert.equal(results.find((r) => r.path === 'Another.pdf')?.page, 1);
+  } finally {
+    score.mockRestore();
+    query.mockRestore();
+    rmSync(file);
+    rmSync(other);
+  }
+});
+
+it('resolves literal PDF basenames and keeps explicit directories', async () => {
+  const { resolveNotePath } = await import('../src/storage/db.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const dir = path.join(vault, 'Library');
+  mkdirSync(dir);
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  await storage.withTestIndexRun(async (run) => {
+    for (const name of ['A_B.pdf', 'A1B.pdf', '10%.pdf', '100.pdf']) {
+      const file = path.join(dir, name);
+      writeFileSync(file, makePdf('Source text'));
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+    }
+  });
+  assert.equal(resolveNotePath('wrong/A1B.pdf'), undefined);
+  assert.equal(resolveNotePath('A%.pdf'), undefined);
+  for (const name of ['A_B.pdf', '10%.pdf'])
+    assert.deepEqual(resolveNotePath(name), { type: 'resolved', path: 'Library/' + name });
+  rmSync(dir, { recursive: true });
+});
+
+it('clears the failed edition when the previously indexed PDF is restored', async () => {
+  const { getIndexFailures } = await import('../src/storage/db.js');
+  const { makePdf } = await import('./helpers/pdf.js');
+  const file = path.join(vault, 'Restore.pdf');
+  const original = makePdf('The original page contents.');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  await storage.withTestIndexRun(async (run) => {
+    writeFileSync(file, original);
+    assert.equal(await indexFile(run, file, 512), 'indexed');
+    writeFileSync(file, 'Not a PDF');
+    assert.equal(typeof (await indexFile(run, file, 512)), 'object');
+    assert.equal(getIndexFailures()[0]?.path, 'Restore.pdf');
+    writeFileSync(file, original);
+    assert.equal(await indexFile(run, file, 512), 'skipped');
+    assert.deepEqual(getIndexFailures(), []);
+    assert.equal(embed.mock.calls.length, 1);
+  });
+  rmSync(file);
+});
+
+it.runIf(process.platform !== 'win32')(
+  'keeps readable pages when Tesseract exits before reading stdin',
+  async () => {
+    const { makePdf } = await import('./helpers/pdf.js');
+    const { pdfDocument } = await import('../src/content/pdf.js');
+    const bin = mkdtempSync(path.join(tmpdir(), 'ohs-ocr-'));
+    const original = process.env.PATH;
+    try {
+      writeFileSync(
+        path.join(bin, 'tesseract'),
+        "#!/bin/sh\necho 'Error opening data file eng.traineddata' >&2\nexit 1\n",
+        { mode: 0o755 },
+      );
+      process.env.PATH = bin;
+      const mixed = await pdfDocument(
+        makePdf('Readable', null),
+        'Mixed',
+        new AbortController().signal,
+      );
+      assert.equal(mixed.text.trim(), 'Readable');
+      assert.equal(mixed.pdf?.[1]?.unreadable, true);
+    } finally {
+      if (original === undefined) delete process.env.PATH;
+      else process.env.PATH = original;
+      rmSync(bin, { recursive: true, force: true });
+    }
+  },
+);
+
+it('distinguishes an unreadable scan from a white page on an explicit read', async () => {
+  const { makePdf } = await import('./helpers/pdf.js');
+  const { readDocuments } = await import('../src/search/searcher.js');
+  const file = path.join(vault, 'Partial.pdf');
+  vi.stubEnv('OBSIDIAN_PDF_REMOTE', 'true');
+  writeFileSync(file, makePdf('A readable page', null, ''));
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = '';
+    await storage.withTestIndexRun(async (run) => {
+      assert.equal(await indexFile(run, file, 512), 'indexed');
+    });
+    await assert.rejects(readDocuments(['Partial.pdf'], { page: 2 }), /OCR/);
+    const [blank] = await readDocuments(['Partial.pdf'], { page: 3 });
+    assert.ok(blank?.found);
+    assert.equal(blank.content, '');
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+    rmSync(file);
+  }
+});
