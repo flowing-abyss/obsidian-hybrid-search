@@ -1,3 +1,4 @@
+import { isSectioned } from '../contracts/documents.js';
 // Leave the final cell free so a terminal never wraps into the other row.
 export function terminalWidth(): number {
   return Math.max(1, (process.stderr.columns || 80) - 1);
@@ -33,9 +34,9 @@ export function createFileIndicator() {
   return {
     trackFile(this: void, file: string) {
       active.add(file);
-      // Markdown reads overlap. Prefer the one running PDF, then the oldest
+      // Markdown reads overlap. Prefer the active document, then the oldest
       // unfinished note, rather than flashing every item added to the batch.
-      if (!visible || !active.has(visible) || /\.pdf$/i.test(file)) draw(file);
+      if (!visible || !active.has(visible) || isSectioned(file)) draw(file);
       return () => {
         active.delete(file);
         if (file !== visible) return;

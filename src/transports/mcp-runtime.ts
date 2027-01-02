@@ -12,6 +12,7 @@ import {
   StatusToolArgumentsSchema,
   type StringArrayParam,
 } from '../contracts/boundary-validation.js';
+import { extensions, isBook } from '../contracts/documents.js';
 import { getChunkPolicyStatus, getIndexContextLength } from '../indexing/chunk-policy.js';
 import {
   createIndexService,
@@ -214,6 +215,10 @@ async function callSearchTool(a: Record<string, unknown>): Promise<McpToolResult
       ...(searchArgs.within !== undefined && { within: searchArgs.within }),
       ...(searchArgs.ext !== undefined && { ext: searchArgs.ext }),
       pdf: searchArgs.pdf === true,
+      documents: searchArgs.documents === true,
+      offset: searchArgs.offset,
+      occurrences: searchArgs.occurrences,
+      window: searchArgs.window,
       scope,
       limit: searchArgs.limit,
       threshold: searchArgs.threshold,
@@ -237,7 +242,11 @@ async function callSearchTool(a: Record<string, unknown>): Promise<McpToolResult
   }
   return textResult(
     JSON.stringify(
-      { results: searchArgs.pdf ? results : results.filter((r) => !isPdf(r.path)) },
+      {
+        results: results.filter(
+          (r) => (searchArgs.pdf || !isPdf(r.path)) && (searchArgs.documents || !isBook(r.path)),
+        ),
+      },
       null,
       2,
     ),
@@ -448,8 +457,12 @@ export function createMcpServer(runtime: McpRuntime): Server {
             },
             ext: {
               type: 'string',
-              enum: ['md', 'pdf'],
+              enum: [...extensions],
               description: 'Restrict format before applying limit.',
+            },
+            documents: {
+              type: 'boolean',
+              description: 'Include indexed books, text, HTML and Word documents.',
             },
             pdf: {
               type: 'boolean',
@@ -478,6 +491,27 @@ export function createMcpServer(runtime: McpRuntime): Server {
           properties: {
             query: { type: 'string' },
             within: { type: 'string' },
+            ext: { type: 'string', enum: [...extensions] },
+            offset: { type: 'integer', minimum: 0 },
+            occurrences: {
+              type: 'boolean',
+              description: 'Return each literal Fulltext occurrence.',
+            },
+            window: {
+              type: 'object',
+              description: 'Read verified plain text around a publication passage in UTF-16 units.',
+              required: ['section', 'start', 'version', 'length'],
+              properties: {
+                section: { type: 'integer', minimum: 0 },
+                start: { type: 'integer', minimum: 0 },
+                length: { type: 'integer', minimum: 1, maximum: 32768 },
+                version: { type: 'string' },
+              },
+            },
+            documents: {
+              type: 'boolean',
+              description: 'Include indexed books, text, HTML and Word documents.',
+            },
             pdf: { type: 'boolean' },
             mode: { type: 'string', enum: ['hybrid', 'semantic', 'fulltext'] },
             limit: { type: 'integer' },

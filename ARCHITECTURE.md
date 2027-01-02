@@ -14,7 +14,7 @@ belong to an owner below; put new files beside the behavior they extend.
 | `transports/` | CLI and MCP commands, IPC, input routing, responses, and server lifecycle |
 | `search/`     | Retrieval, ranking, note reads, and result caching                        |
 | `indexing/`   | Indexing queue, watcher reconciliation, and embedding work                |
-| `content/`    | Markdown extraction, links, chunking, tokens, and text normalization      |
+| `content/`    | Document extraction, links, chunking, tokens, and text normalization      |
 | `inference/`  | Embedding providers, reranking, model sessions, and device selection      |
 | `storage/`    | SQLite lifecycle, schema, queries, transactions, and index generation     |
 | `vault/`      | Vault discovery and file selection                                        |
@@ -129,11 +129,18 @@ Use the OHS writer for all changes.
 
 ## Extensions and checks
 
-For images and PDFs, keep attachment discovery in `vault/`, extraction in
-`content/`, model work in `inference/`, and persistence in `storage/`. Define
-attachment identity, owning notes, page or region locations, and compatible
-embedding spaces before adding retrieval. Markdown character offsets are not
-attachment locations. Add interfaces when implementing that feature.
+Keep file discovery in `vault/`, extraction in `content/`, model work in
+`inference/`, and persistence in `storage/`. Markdown uses note-relative offsets.
+PDF pages, book sections in reading order and Word text share the section index
+and unchanged embedding reuse. A section number is internal to that index.
+Only PDF exposes a page number. Books and Word use `PassageTarget` from
+`contracts/documents.ts` with a native source, zero-based UTF-16 range, quote,
+context and version. `search/` verifies the source before serving a bounded
+text window. It does not persist complete documents for previews.
+
+Local CLI search includes all supported formats. Protocol clients opt into
+PDFs and other documents separately. Remote embedding of each group requires
+its own explicit consent. Preserve these boundaries when adding file types.
 
 [Architecture tests](test/architecture-boundaries.test.ts) enforce directory
 ownership, dependency direction, and storage access with valid and rejected

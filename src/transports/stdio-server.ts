@@ -6,6 +6,7 @@ import {
   StdioStatusRequestSchema,
   type SearchOptionsBoundary,
 } from '../contracts/boundary-validation.js';
+import { isBook } from '../contracts/documents.js';
 import type { SearchOptions, SearchResult } from '../search/searcher.js';
 
 export type SearchFunction = (query: string, options?: SearchOptions) => Promise<SearchResult[]>;
@@ -87,7 +88,10 @@ export async function handleStdioLine(
     writeLine(
       JSON.stringify({
         id,
-        results: req.options?.pdf ? results : results.filter((r) => !isPdf(r.path)),
+        results: results.filter(
+          (r) =>
+            (req.options?.pdf || !isPdf(r.path)) && (req.options?.documents || !isBook(r.path)),
+        ),
       }),
     );
   } catch (err) {
@@ -102,6 +106,10 @@ function normalizeSearchOptions(rawOptions: SearchOptionsBoundary | undefined): 
   }
 
   const options: SearchOptions = {};
+  if (rawOptions.documents !== undefined) options.documents = rawOptions.documents;
+  if (rawOptions.occurrences !== undefined) options.occurrences = rawOptions.occurrences;
+  if (rawOptions.window !== undefined) options.window = rawOptions.window;
+  if (rawOptions.offset !== undefined) options.offset = rawOptions.offset;
   if (rawOptions.ext !== undefined) options.ext = rawOptions.ext;
   if (rawOptions.within !== undefined) options.within = rawOptions.within;
   if (rawOptions.pdf !== undefined) options.pdf = rawOptions.pdf;

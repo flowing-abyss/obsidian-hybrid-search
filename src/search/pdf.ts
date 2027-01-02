@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
+import type { BookSection } from '../content/book.js';
 import type { PdfMark } from '../content/document.js';
 import { extractPdf, pdfLimit, pdfVersion } from '../content/pdf.js';
+import { isBook, type PassageTarget } from '../contracts/documents.js';
 import { config } from '../runtime/config.js';
 import { digest, readDependencies, restore } from '../storage/document-text.js';
 import { pdfPage, rankedPages, type PageRow } from '../storage/pdf-queries.js';
 import { renderMatch } from '../storage/snippets.js';
 import { createNoteSourceReader } from '../vault/note-source.js';
+import { readPublicationSection } from './publication.js';
 import { measureSearchStage, measureSearchStageSync } from './search-profile.js';
+import { literals, safeRange, semanticRange, targetFor } from './target.js';
 
 const cache = new Map<string, string>();
 let units = 0;
@@ -106,7 +110,18 @@ export async function readPdf(path: string, page: number) {
   return text;
 }
 
+export async function readSection(
+  path: string,
+  row: PageRow,
+  preview = true,
+): Promise<{ text: string; section?: BookSection } | undefined> {
+  if (isBook(path)) return readPublicationSection(path, row);
+  const text = await readPage(path, row, false, preview);
+  if (text !== undefined) return { text };
+}
+
 interface Candidate {
+  passage?: PassageTarget;
   annotation?: string;
   path: string;
   snippet: string;
@@ -114,12 +129,12 @@ interface Candidate {
   chunkText?: string;
   page?: number;
   pages?: number[];
-  pdfQuery?: { expression: string; verbatim: boolean };
-  vectorPage?: { page: number; start: number; end: number };
+  pdfQuery?: { input: string; expression: string; verbatim: boolean };
+  vectorPage?: { input?: string; page: number; start: number; end: number };
 }
 
 export async function resolveEvidence(hit: Candidate, preview = true, pinned?: number) {
-  if (hit.page) return;
+  if (hit.page || hit.passage) return;
   readDependencies()?.set(hit.path, '');
   const lexical = measureSearchStageSync('pdfLexical', () =>
     hit.pdfQuery ? (pinned ? [pinned] : rankedPages(hit.path, hit.pdfQuery.expression)) : [],
@@ -133,9 +148,10 @@ export async function resolveEvidence(hit: Candidate, preview = true, pinned?: n
   const page = pinned ?? verbatim ?? hit.vectorPage?.page ?? lexical[0] ?? 1;
   const row = pdfPage(hit.path, page);
   if (!row) return;
-  const text = await readPage(hit.path, row, false, preview);
-  if (text === undefined) return;
-  hit.page = page;
+  const verified = await readSection(hit.path, row, preview);
+  if (!verified) return;
+  const { text, section } = verified;
+  if (!section) hit.page = page;
   const alternatives = new Set(lexical);
   if (hit.vectorPage) alternatives.add(hit.vectorPage.page);
   alternatives.delete(page);
@@ -143,37 +159,89 @@ export async function resolveEvidence(hit: Candidate, preview = true, pinned?: n
   if (hit.vectorPage && hit.vectorPage.page !== page && others.length > 3)
     others[2] = hit.vectorPage.page;
   others.splice(3);
-  if (others.length) hit.pages = others;
+  if (!section && others.length) hit.pages = others;
   if (!preview) return;
   const fragment = hit.vectorPage?.page === page ? hit.vectorPage : undefined;
   const body = fragment ? text.slice(fragment.start - row.start, fragment.end - row.start) : text;
-  hit.chunkText = body;
-  hit.snippet = body;
-  if (text && hit.pdfQuery && lexical.includes(page)) {
-    const start = '\u0001',
-      end = '\u0002';
-    const match = renderMatch(
-      { title: '', aliases: null },
-      row.hash,
-      text,
-      hit.pdfQuery.expression,
-      start,
-      end,
-      64,
-      !!row.marks,
-    );
-    if (row.marks && match.offset >= 0) {
-      const marks = JSON.parse(row.marks) as PdfMark[];
-      const relevant = marks.filter((m) => m.start <= match.offset && m.end > match.offset);
-      if (relevant.length === 1 && relevant[0]?.id) hit.annotation = relevant[0].id;
-    }
-    if (match.snippet) {
-      const first = match.snippet.indexOf(start);
-      const last = match.snippet.indexOf(end);
-      if (first >= 0 && last > first)
-        hit.hit = { heading: 0, start: first, end: last - start.length, offset: 0 };
-      hit.snippet = match.snippet.replaceAll(start, '').replaceAll(end, '');
-    }
-    if (!fragment) hit.chunkText = hit.snippet;
+  hit.chunkText = section ? safeRange(body, 0, 4096) : body;
+  hit.snippet = hit.chunkText;
+  if (fragment) {
+    const from = Math.max(0, fragment.start - row.start);
+    const focus = semanticRange(body, fragment.input ?? '');
+    hit.passage = targetFor(row, text, from + focus.start, focus.length, 'semantic', section);
+    if (hit.passage) hit.snippet = safeRange(body, focus.start, focus.start + 4096);
   }
+  if (section && !fragment && !lexical.includes(page))
+    hit.passage = targetFor(row, text, 0, Math.min(text.length, 160), 'semantic', section);
+  if (text && hit.pdfQuery && lexical.includes(page))
+    lexicalEvidence(hit, hit.pdfQuery, row, text, section, !!fragment);
+}
+
+function lexicalEvidence(
+  hit: Candidate,
+  query: NonNullable<Candidate['pdfQuery']>,
+  row: PageRow,
+  text: string,
+  section: BookSection | undefined,
+  fragment: boolean,
+) {
+  const literal = literals(text, query.input).next().value;
+  if (literal) {
+    focusLiteral(hit, row, text, literal.start, literal.end, section);
+    return;
+  }
+  if (fragment && section && hit.passage) return;
+  const start = '\u0001',
+    end = '\u0002';
+  const match = renderMatch(
+    { title: '', aliases: null },
+    row.hash,
+    text,
+    query.expression,
+    start,
+    end,
+    64,
+    !!row.marks,
+  );
+  if (row.marks && match.offset >= 0) {
+    const marks = JSON.parse(row.marks) as PdfMark[];
+    const relevant = marks.filter((m) => m.start <= match.offset && m.end > match.offset);
+    if (relevant.length === 1 && relevant[0]?.id) hit.annotation = relevant[0].id;
+  }
+  if (match.snippet) {
+    const first = match.snippet.indexOf(start);
+    const last = match.snippet.indexOf(end);
+    if (first >= 0 && last > first)
+      hit.hit = { heading: 0, start: first, end: last - start.length, offset: 0 };
+    hit.snippet = match.snippet.replaceAll(start, '').replaceAll(end, '');
+  }
+  if (match.offset >= 0 && hit.hit)
+    hit.passage = targetFor(
+      row,
+      text,
+      match.offset,
+      hit.hit.end - hit.hit.start,
+      'literal',
+      section,
+      hit.annotation,
+    );
+  if (!fragment) hit.chunkText = hit.snippet;
+}
+
+export function focusLiteral(
+  hit: Candidate,
+  row: PageRow,
+  text: string,
+  start: number,
+  end: number,
+  section?: BookSection,
+) {
+  const target = targetFor(row, text, start, end - start, 'literal', section);
+  if (!target) return;
+  hit.passage = target;
+  if (target.annotation) hit.annotation = target.annotation;
+  const prefix = safeRange(text, Math.max(0, start - 56), start);
+  hit.snippet = prefix + safeRange(text, start, end + 256);
+  hit.hit = { heading: 0, start: prefix.length, end: prefix.length + end - start, offset: 0 };
+  hit.chunkText = hit.snippet;
 }

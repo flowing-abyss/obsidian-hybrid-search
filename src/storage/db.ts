@@ -6,6 +6,7 @@ import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
 import { CONTENT_POLICY_IDENTITY, type SourcePart } from '../content/content-ignore.js';
 import { markdownTargets, type DocumentTargets } from '../content/document.js';
 import { normalizeNotePath, normalizeTag } from '../content/text-normalization.js';
+import { extension, isSectioned } from '../contracts/documents.js';
 import { config } from '../runtime/config.js';
 import { withSqliteNativeBinding } from '../runtime/sqlite-binding.js';
 import { getIgnoreSignature, isIgnored } from '../vault/ignore.js';
@@ -919,7 +920,7 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
   const exact = getNoteByPath(normalized);
   if (exact) return { type: 'resolved', path: exact.path };
 
-  if (!/\.(?:md|pdf)$/i.test(normalized)) {
+  if (!extension(normalized)) {
     const withExtension = `${normalized}.md`;
     const withExtensionNote = getNoteByPath(withExtension);
     if (withExtensionNote) return { type: 'resolved', path: withExtensionNote.path };
@@ -928,7 +929,7 @@ export function resolveNotePath(input: string): NotePathResolution | undefined {
   const inputFileName = normalized.split('/').pop() ?? normalized;
   const basename = inputFileName.endsWith('.md') ? inputFileName.slice(0, -3) : inputFileName;
   if (!basename) return undefined;
-  const pdf = /\.pdf$/i.test(inputFileName);
+  const pdf = isSectioned(inputFileName);
   if (pdf && normalized !== inputFileName) return undefined;
   const file = pdf ? inputFileName : basename + '.md';
 
@@ -1304,7 +1305,7 @@ export function deleteNote(lease: IndexLease, notePath: string, keepLinks = fals
     db.prepare('DELETE FROM note_urls WHERE from_path = ?').run(notePath);
     db.prepare('DELETE FROM notes WHERE id = ?').run(note.id);
     invalidateWikiLinks(db);
-    if (/\.pdf$/i.test(notePath))
+    if (isSectioned(notePath))
       db.prepare("DELETE FROM settings WHERE key='markdown_links_v1'").run();
     logEvent('deleted', notePath);
     bumpDbVersion();
