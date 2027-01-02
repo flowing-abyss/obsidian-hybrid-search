@@ -351,6 +351,31 @@ describe('CrossEncoderReranker._loadModel', () => {
     assert.strictEqual(result[0]![0]!.score, 0.5);
     assert.strictEqual(result[1]![0]!.score, 0);
   });
+
+  it('requires one complete row per document before caching custom model scores', async () => {
+    const loader = await getMockedSequenceClassification();
+    const model = vi
+      .fn()
+      .mockResolvedValueOnce({ logits: { data: new Float32Array([0.5]), dims: [2, 1] } })
+      .mockResolvedValueOnce({ logits: { data: new Float32Array(2), dims: [1, 2] } })
+      .mockResolvedValueOnce({
+        logits: { data: new Float32Array([0, 0.5, 0, 0.25]), dims: [2, 2] },
+      });
+    loader.from_pretrained.mockResolvedValue(model);
+    const r = new CrossEncoderReranker('test-model');
+    const score = () =>
+      r.scoreAll(
+        'q',
+        [
+          { title: 'A', snippet: 'a' },
+          { title: 'B', snippet: 'b' },
+        ],
+        { requireScores: true },
+      );
+    await assert.rejects(score(), /Reranker unavailable/);
+    await assert.rejects(score(), /Reranker unavailable/);
+    assert.deepEqual(await score(), [0.5, 0.25]);
+  });
 });
 
 describe('GTE default reranker', () => {
@@ -468,4 +493,19 @@ describe('CrossEncoderReranker.ensureLoaded failure', () => {
     assert.strictEqual(scores[0], 0);
     assert.strictEqual(scores[1], 0);
   });
+});
+
+it('allows search to distinguish unavailable scores and retry a rejected model load', async () => {
+  const r = new CrossEncoderReranker('mock-model');
+  const load = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('private data'))
+    .mockResolvedValue(makeMockPipeline(() => 0.75));
+  Object.assign(r, { _loadModel: load });
+  const candidates = [{ title: 'A', snippet: 'text' }];
+  await assert.rejects(
+    r.scoreAll('q', candidates, { requireScores: true }),
+    /^Error: Reranker unavailable$/,
+  );
+  assert.deepEqual(await r.scoreAll('q', candidates), [0.75]);
 });

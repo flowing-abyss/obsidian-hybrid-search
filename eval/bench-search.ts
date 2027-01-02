@@ -21,6 +21,7 @@ import {
   modelDigest,
   nodeEntry,
   parseCatalog,
+  queryFile,
   readJson,
   requireVault,
   rssPreload,
@@ -31,7 +32,7 @@ import {
 import { watchSearchSql } from './bench/sql.js';
 
 const [split, mode, language, commit] = process.argv.slice(2);
-assert(split && ['quick', 'work', 'xquad', 'load'].includes(split));
+assert(split && ['quick', 'work', 'control', 'xquad', 'load'].includes(split));
 assert(
   mode === 'title' ||
     mode === 'hybrid' ||
@@ -66,7 +67,7 @@ assert(
   matchesIndex(source, index.key, index.manifest, index.modelHash),
   'Index does not match the benchmark implementation',
 );
-const all = readJson<BenchQuery[]>(path.join(dir, 'golden-set.json'));
+const all = readJson<BenchQuery[]>(path.join(dir, queryFile(split)));
 const queries = selectQueries(all, split, language);
 const options = {
   mode: mode === 'rerank' ? 'hybrid' : mode,
@@ -85,9 +86,9 @@ assert.equal(getDbVersion(), index.generation);
 const sql = watchSearchSql(db);
 let logits: number[] = [];
 const score = reranker.scoreAll.bind(reranker);
-reranker.scoreAll = async (text, candidates) => {
-  const scores = await score(text, candidates);
-  if (scores.length === candidates.length) logits = scores;
+reranker.scoreAll = async (...args) => {
+  const scores = await score(...args);
+  if (scores.length === args[1].length) logits = scores;
   return scores;
 };
 function checkRows(rows: SearchResult[]) {

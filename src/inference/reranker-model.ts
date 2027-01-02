@@ -14,6 +14,7 @@ interface RerankerInput {
 }
 export type RerankerPipeline = (
   inputs: RerankerInput[],
+  requireScores?: boolean,
 ) => Promise<Array<Array<{ label: string; score: number }>>>;
 interface Logits {
   data: Float32Array;
@@ -115,7 +116,7 @@ export async function loadRerankerModel(
   } finally {
     download.finish();
   }
-  return async (inputs) => {
+  return async (inputs, requireScores) => {
     const encoded = tokenizer(
       inputs.map((c) => c.text),
       {
@@ -126,19 +127,22 @@ export async function loadRerankerModel(
       },
     );
     const { logits } = await model(encoded);
+    if (!logits) throw new Error('Reranker returned invalid logits');
+    const gte = modelName === DEFAULT_RERANKER_MODEL;
+    const numLabels = logits.dims?.[1] ?? 1;
     if (
-      !logits ||
-      (modelName === DEFAULT_RERANKER_MODEL &&
-        (!Array.isArray(logits.dims) ||
-          logits.dims.length !== 2 ||
-          logits.dims[0] !== inputs.length ||
-          logits.dims[1] !== 1 ||
-          !logits.data ||
-          logits.data.length !== inputs.length ||
-          !Array.from(logits.data).every(Number.isFinite)))
+      (gte || requireScores) &&
+      (!Array.isArray(logits.dims) ||
+        logits.dims.length !== 2 ||
+        logits.dims[0] !== inputs.length ||
+        !Number.isInteger(logits.dims[1]) ||
+        numLabels < 1 ||
+        (gte && numLabels !== 1) ||
+        !logits.data ||
+        logits.data.length !== inputs.length * numLabels ||
+        !logits.data.every(Number.isFinite))
     )
       throw new Error('Reranker returned invalid logits');
-    const numLabels = logits.dims[1] ?? 1;
     return inputs.map((_, i) => [
       { label: 'LABEL_1', score: logits.data[i * numLabels + numLabels - 1] ?? 0 },
     ]);

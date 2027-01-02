@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { it } from 'vitest';
-import { benchEnv, indexFingerprint, selectQueries, timing } from '../eval/bench/runtime.js';
+import {
+  benchEnv,
+  indexFingerprint,
+  queryFile,
+  selectQueries,
+  timing,
+} from '../eval/bench/runtime.js';
 
 it('isolates benchmark workers from private settings', () => {
   const env = benchEnv('/fixture/dataset', {
@@ -61,4 +67,11 @@ it('uses nearest ranks for tails and reports small samples without a p95', () =>
     p50: 50.5,
     p95: 95,
   });
+});
+it('only scores held-out examples on an explicit control run', () => {
+  const fixtures = { 'golden-set.json': 'work example', 'control.json': 'sealed example' };
+  for (const action of ['quick', 'work', 'load', 'xquad']) {
+    assert.equal(fixtures[queryFile(action)], 'work example');
+  }
+  assert.equal(fixtures[queryFile('control')], 'sealed example');
 });

@@ -30,16 +30,25 @@ const { values: flags, positionals } = parseArgs({
 const action = positionals[0];
 if (flags.help) {
   console.log(
-    'eval:bench <prepare|check|index|quick|work|xquad|load|probes|compare> [--set miracl|scifact|mldr|xquad] [--mode fulltext|semantic|hybrid|title|rerank] [--root DIR] [--out NEW_DIR] [--offline] [--json]\ncompare --before FILE --after FILE --factor mode|revision|queryLang',
+    'eval:bench <prepare|check|index|quick|work|control|xquad|load|probes|compare> [--set miracl|scifact|mldr|xquad] [--mode fulltext|semantic|hybrid|title|rerank] [--root DIR] [--out NEW_DIR] [--offline] [--json]\ncompare --before FILE --after FILE --factor mode|revision|queryLang',
   );
   process.exit(0);
 }
 assert(
   positionals.length === 1 &&
     action &&
-    ['prepare', 'check', 'index', 'quick', 'work', 'xquad', 'load', 'probes', 'compare'].includes(
-      action,
-    ),
+    [
+      'prepare',
+      'check',
+      'index',
+      'quick',
+      'work',
+      'control',
+      'xquad',
+      'load',
+      'probes',
+      'compare',
+    ].includes(action),
   'See npm run eval:bench -- --help',
 );
 const root = path.resolve(flags.root);
@@ -58,11 +67,14 @@ assert(
   'Scale requires --set miracl and --size 50000 or 100000',
 );
 assert(!flags.reverse || action === 'prepare', 'Use prepare --reverse');
-assert(!flags.mode || ['quick', 'work', 'xquad'].includes(action), '--mode requires a ranking run');
+assert(
+  !flags.mode || ['quick', 'work', 'control', 'xquad'].includes(action),
+  '--mode requires a ranking run',
+);
 const modesFor = (action: string) =>
   action === 'quick'
     ? ['fulltext', 'semantic', 'hybrid', 'rerank', 'title']
-    : action === 'work'
+    : action === 'work' || action === 'control'
       ? ['fulltext', 'semantic', 'hybrid']
       : ['semantic', 'hybrid'];
 if (flags.mode)
